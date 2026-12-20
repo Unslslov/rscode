@@ -22,7 +22,7 @@ use webview2_com::{AddScriptToExecuteOnDocumentCreatedCompletedHandler, CreateCo
 use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_OR, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetWindowLongW, IsChild, RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetParent, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WNDCLASSW, WS_CHILD,
@@ -65,6 +65,8 @@ pub struct Host {
     webview: RefCell<Option<ICoreWebView2>>,
     /// The frame last set, in the parent's physical pixels.
     frame: Cell<Option<RECT>>,
+    /// While a GPUI menu owns input, the host frame and the menu cutouts in child coordinates.
+    menu_clip: RefCell<Option<(RECT, Vec<RECT>)>>,
     /// The webview was dropped: a controller arriving later is closed at once.
     closed: Cell<bool>,
 }
@@ -86,6 +88,36 @@ impl Host {
     fn requested_visible(&self) -> bool {
         // SAFETY: the HWND is owned by this live host.
         unsafe { GetWindowLongW(self.hwnd, GWL_STYLE) & WS_VISIBLE.0 as i32 != 0 }
+    }
+
+    /// WebView2 floats above GPUI. Let GPUI draw only through the menu rectangles and receive
+    /// outside clicks to dismiss the menu, leaving the rest of each panel visible.
+    pub(crate) fn clip_menus(&self, window: &Window, menus: &[Bounds<Pixels>]) {
+        if menus.is_empty() && self.menu_clip.borrow().is_none() {
+            return;
+        }
+        let Some(frame) = self.frame.get() else { return };
+        let next = (!menus.is_empty()).then(|| {
+            let holes = menus.iter().filter_map(|menu| menu_cutout(frame, physical(window, *menu))).collect::<Vec<_>>();
+            (frame, holes)
+        });
+        if *self.menu_clip.borrow() == next {
+            return;
+        }
+        let was_open = self.menu_clip.borrow().is_some();
+        let was_clipped = self.menu_clip.borrow().as_ref().is_some_and(|(_, holes)| !holes.is_empty());
+        if was_open != next.is_some() {
+            // SAFETY: this live child belongs to the host on the window thread.
+            let _ = unsafe { EnableWindow(self.hwnd, next.is_none()) };
+        }
+        if let Some((frame, holes)) = next.as_ref().filter(|(_, holes)| !holes.is_empty()) {
+            let full = RECT { left: 0, top: 0, right: frame.right - frame.left, bottom: frame.bottom - frame.top };
+            set_region(self.hwnd, &[full], holes);
+        } else if was_clipped {
+            // SAFETY: remove the system-owned region from this host's child.
+            let _ = unsafe { SetWindowRgn(self.hwnd, None, true) };
+        }
+        self.menu_clip.replace(next);
     }
 
     fn set_visible(&self, visible: bool) {
@@ -121,7 +153,7 @@ pub(super) struct Native {
 impl Native {
     pub(super) fn new(window: &Window, resources: Rc<Resources>, url: String) -> Self {
         let parent = gpui_hwnd(window);
-        let host = Rc::new(Host { hwnd: child_window(parent), controller: RefCell::default(), webview: RefCell::default(), frame: Cell::default(), closed: Cell::default() });
+        let host = Rc::new(Host { hwnd: child_window(parent), controller: RefCell::default(), webview: RefCell::default(), frame: Cell::default(), menu_clip: RefCell::default(), closed: Cell::default() });
         create(host.clone(), resources, url);
         Native { host, parent }
     }
@@ -438,27 +470,48 @@ impl ClipView {
         let rects: Vec<RECT> = hit_rects.into_iter().map(|rect| physical(window, rect)).collect();
         let hole = hole.map(|hole| physical(window, hole));
         if self.shape.borrow().as_ref() != Some(&(rects.clone(), hole)) {
-            self.set_region(&rects, hole);
+            set_region(self.hwnd, &rects, hole.as_slice());
             *self.shape.borrow_mut() = Some((rects, hole));
         }
     }
+}
 
-    fn set_region(&self, rects: &[RECT], hole: Option<RECT>) {
-        // SAFETY: GDI regions this function owns until SetWindowRgn takes the combined one.
-        unsafe {
-            let region = CreateRectRgn(0, 0, 0, 0);
-            let combine = |rect: &RECT, mode| {
-                let part = CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom);
-                CombineRgn(Some(region), Some(region), Some(part), mode);
-                let _ = DeleteObject(part.into());
-            };
-            for rect in rects {
-                combine(rect, RGN_OR);
-            }
-            if let Some(hole) = hole {
-                combine(&hole, RGN_DIFF);
-            }
-            SetWindowRgn(self.hwnd, Some(region), true);
+fn menu_cutout(frame: RECT, menu: RECT) -> Option<RECT> {
+    let left = frame.left.max(menu.left) - frame.left;
+    let top = frame.top.max(menu.top) - frame.top;
+    let right = frame.right.min(menu.right) - frame.left;
+    let bottom = frame.bottom.min(menu.bottom) - frame.top;
+    (left < right && top < bottom).then_some(RECT { left, top, right, bottom })
+}
+
+#[test]
+fn menu_only_cuts_the_overlapping_part_of_each_panel() {
+    let menu = RECT { left: 140, top: 90, right: 350, bottom: 160 };
+    let panel = RECT { left: 300, top: 60, right: 800, bottom: 900 };
+    assert_eq!(menu_cutout(panel, menu), Some(RECT { left: 0, top: 30, right: 50, bottom: 100 }));
+    assert_eq!(menu_cutout(RECT { left: 350, ..panel }, menu), None);
+    let submenu = RECT { left: 350, top: 125, right: 820, bottom: 950 };
+    assert_eq!(menu_cutout(panel, submenu), Some(RECT { left: 50, top: 65, right: 500, bottom: 840 }));
+    assert_eq!(menu_cutout(RECT { bottom: 125, ..panel }, submenu), None);
+}
+
+fn set_region(hwnd: HWND, rects: &[RECT], holes: &[RECT]) {
+    // SAFETY: GDI regions this function owns until SetWindowRgn takes the combined one.
+    unsafe {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        let combine = |rect: &RECT, mode| {
+            let part = CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom);
+            CombineRgn(Some(region), Some(region), Some(part), mode);
+            let _ = DeleteObject(part.into());
+        };
+        for rect in rects {
+            combine(rect, RGN_OR);
+        }
+        for hole in holes {
+            combine(hole, RGN_DIFF);
+        }
+        if SetWindowRgn(hwnd, Some(region), true) == 0 {
+            let _ = DeleteObject(region.into());
         }
     }
 }

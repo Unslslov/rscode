@@ -299,6 +299,11 @@ impl Workbench {
         let webview = panel.filter(|panel| !panel.covered).and_then(|panel| panel.webview.as_ref());
         let element = webview.and_then(Webview::element);
         let view = webview.filter(|_| element.is_none()).map(Webview::view);
+        #[cfg(target_os = "windows")]
+        let menus: Vec<_> = self.context_menu.iter().flat_map(|menu| &menu.levels).map(|level| {
+            let height = super::context_menu::menu_height(&level.actions);
+            Bounds { origin: level.origin, size: gpui::size(gpui::px(level.width), gpui::px(height)) }
+        }).collect();
         let placed = panel.map(|panel| panel.bounds.clone());
         let shown = element.clone();
         div()
@@ -310,6 +315,8 @@ impl Workbench {
                     move |bounds, window, cx| {
                         if let Some(view) = &view {
                             webview::place(view, window, bounds, cx);
+                            #[cfg(target_os = "windows")]
+                            view.clip_menus(window, &menus);
                         }
                         if let Some(shown) = &shown {
                             shown.set_background(background, cx);
@@ -327,11 +334,16 @@ impl Workbench {
     }
 
     /// Native views draw over GPUI's layer: a quick input, menu or dialog on top of a webview would be hidden.
+    /// Windows panels clip around menus in webview_body. Other native surfaces keep the
     /// shortcut: the webview hides under these overlays, where Electron draws them over its iframe. Where GPUI draws the
     /// views (`webview::DRAWN_BY_GPUI`) the overlays draw over them instead (`over_webviews`), so the webview stays: hiding
     /// it there blanked its area, white in a light theme, for as long as a context menu showed.
     pub(super) fn webview_covered(&self) -> bool {
-        let overlay = self.quick_inputs.current().is_some() || self.context_menu.is_some() || !self.dialogs.is_empty();
+        self.covered_by_overlay(self.context_menu.is_some())
+    }
+
+    fn covered_by_overlay(&self, menu: bool) -> bool {
+        let overlay = self.quick_inputs.current().is_some() || menu || !self.dialogs.is_empty();
         self.keybindings_editor.open || (overlay && !webview::DRAWN_BY_GPUI)
     }
 
@@ -342,7 +354,8 @@ impl Workbench {
         self.sync_media_fullscreen();
         let visible_views = self.visible_webview_views();
         let visible_editors = self.visible_editor_documents();
-        let covered = self.webview_covered();
+        // WebView2 panels cut the open menu levels out of their child windows in webview_body.
+        let covered = self.covered_by_overlay(!cfg!(target_os = "windows") && self.context_menu.is_some());
         // The modal part covers the grid's webviews.
         let modal = self.modal_group_open().then(|| self.editors.group_tabs(crate::editor::MODAL_GROUP)).and_then(|(editors, active)| active.map(|index| &editors[index]));
         let modal = modal.map(|editor| (editor.document().scheme.clone(), editor.document().path.clone(), editor.model_id));
@@ -934,6 +947,18 @@ impl Workbench {
         true
     }
 
+    /// The menu borrowed the keyboard from a WebView2 child. Re-enable it before MoveFocus, without
+    /// waiting for the next layout. Keep the handle for a pending menu command in run_in_webview.
+    #[cfg(target_os = "windows")]
+    pub(super) fn restore_webview_menu_focus(&self, window: &Window) {
+        let Some(handle) = &self.webview_panels.context_menu_panel else { return };
+        let Some(panel) = self.webview_panels.panels.iter().find(|panel| &panel.handle == handle && !panel.covered) else { return };
+        if let Some(webview) = &panel.webview {
+            webview.view().clip_menus(window, &[]);
+            webview.take_keyboard();
+        }
+    }
+
     /// `onDidHideContextMenu`: the page drops its `vscode-context-menu-visible` class, and gets back the selection the
     /// menu's keyboard took (`Webview::restore_selection`) before the menu's command runs.
     pub(super) fn webview_context_menu_hidden(&mut self) {
@@ -1307,6 +1332,11 @@ mod tests {
             workbench.update_in(cx, |workbench, window, cx| {
                 let data = json!({ "clientX": 10, "clientY": 20, "context": context });
                 workbench.handle_webview_event(WebviewEvent { id: "h1".into(), channel: "did-context-menu".into(), data, read: None }, window, cx);
+                #[cfg(target_os = "windows")]
+                {
+                    workbench.update_webview_panels(window, cx);
+                    assert!(!workbench.webview_panels.panels[0].covered);
+                }
                 let menu = workbench.context_menu.as_ref().expect("the webview context menu shows");
                 let titles: Vec<String> = menu.levels[0].actions.iter().filter_map(|action| match action { MenuAction::Command { title, .. } => Some(title.clone()), _ => None }).collect();
                 (titles, menu.args.clone())
@@ -1319,6 +1349,9 @@ mod tests {
         workbench.update_in(cx, |workbench, window, cx| {
             workbench.handle_webview_event(WebviewEvent { id: "h1".into(), channel: "did-focus".into(), data: Value::Null, read: None }, window, cx);
             assert!(workbench.context_menu.is_some() && window.focused(cx).is_some(), "the right click's late did-focus leaves the focus in the menu");
+            assert!(workbench.context_menu_key(&gpui::Keystroke::parse("escape").unwrap(), window, cx));
+            workbench.update_webview_panels(window, cx);
+            assert!(workbench.context_menu.is_none() && !workbench.webview_panels.panels[0].covered);
         });
     }
 

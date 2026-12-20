@@ -345,7 +345,13 @@ impl Workbench {
         if menu.focus.contains_focused(window, cx) {
             match &menu.focus_to_return {
                 Some(focus) => window.focus(focus, cx),
-                None => window.blur(cx),
+                None => {
+                    window.blur(cx);
+                    #[cfg(target_os = "windows")]
+                    if window.is_window_active() && menu.args.first().is_some_and(|arg| arg.get("webview").is_some()) {
+                        self.restore_webview_menu_focus(window);
+                    }
+                }
             }
         }
         if menu.menubar {
@@ -679,7 +685,7 @@ fn text_width(text: &str, window: &Window) -> f32 {
 }
 
 /// The border, the bar's padding, the items and the separators.
-fn menu_height(actions: &[MenuAction]) -> f32 {
+pub(super) fn menu_height(actions: &[MenuAction]) -> f32 {
     2. + 2. * BAR_PADDING + actions.iter().map(row_height).sum::<f32>()
 }
 

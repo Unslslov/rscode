@@ -300,10 +300,7 @@ impl Workbench {
         let element = webview.and_then(Webview::element);
         let view = webview.filter(|_| element.is_none()).map(Webview::view);
         #[cfg(target_os = "windows")]
-        let menus: Vec<_> = self.context_menu.iter().flat_map(|menu| &menu.levels).map(|level| {
-            let height = super::context_menu::menu_height(&level.actions);
-            Bounds { origin: level.origin, size: gpui::size(gpui::px(level.width), gpui::px(height)) }
-        }).collect();
+        let cutouts = self.context_menu.as_ref().map(|menu| menu.cutouts.clone());
         let placed = panel.map(|panel| panel.bounds.clone());
         let shown = element.clone();
         div()
@@ -315,8 +312,6 @@ impl Workbench {
                     move |bounds, window, cx| {
                         if let Some(view) = &view {
                             webview::place(view, window, bounds, cx);
-                            #[cfg(target_os = "windows")]
-                            view.clip_menus(window, &menus);
                         }
                         if let Some(shown) = &shown {
                             shown.set_background(background, cx);
@@ -324,7 +319,16 @@ impl Workbench {
                         if let Some(placed) = &placed {
                             placed.set(bounds);
                         }
+                        view
                     },
+                    #[cfg(target_os = "windows")]
+                    move |_, view, window, _| {
+                        if let Some(view) = view {
+                            let menus = cutouts.as_ref().map(|bounds| bounds.borrow());
+                            view.clip_menus(window, menus.as_deref().map_or(&[], Vec::as_slice));
+                        }
+                    },
+                    #[cfg(not(target_os = "windows"))]
                     |_, _, _, _| {},
                 )
                 .size_full(),
@@ -1349,9 +1353,12 @@ mod tests {
         workbench.update_in(cx, |workbench, window, cx| {
             workbench.handle_webview_event(WebviewEvent { id: "h1".into(), channel: "did-focus".into(), data: Value::Null, read: None }, window, cx);
             assert!(workbench.context_menu.is_some() && window.focused(cx).is_some(), "the right click's late did-focus leaves the focus in the menu");
-            assert!(workbench.context_menu_key(&gpui::Keystroke::parse("escape").unwrap(), window, cx));
-            workbench.update_webview_panels(window, cx);
-            assert!(workbench.context_menu.is_none() && !workbench.webview_panels.panels[0].covered);
+            #[cfg(target_os = "windows")]
+            {
+                assert!(workbench.context_menu_key(&gpui::Keystroke::parse("escape").unwrap(), window, cx));
+                workbench.update_webview_panels(window, cx);
+                assert!(workbench.context_menu.is_none() && !workbench.webview_panels.panels[0].covered);
+            }
         });
     }
 

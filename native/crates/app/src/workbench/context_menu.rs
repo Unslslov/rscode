@@ -31,6 +31,7 @@ const BAR_PADDING: f32 = 4.;
 const MIN_WIDTH: f32 = 160.;
 /// cornerRadius.large and cornerRadius.medium under Modern UI (roundedCorners.css).
 const RADIUS: f32 = 8.;
+const SHADOW_BLUR: f32 = 6.;
 const ITEM_RADIUS: f32 = 6.;
 
 /// The submenu indicator: a 16px chevron in `padding: 0 1.8em` of its 16px font, pulled 20px right. The pull does not
@@ -55,6 +56,9 @@ pub(super) type ItemRun = std::rc::Rc<dyn Fn(&mut Workbench, &mut Window, &mut C
 pub struct ContextMenu {
     /// The root menu and its open submenus; keys go to the last.
     pub(super) levels: Vec<MenuLevel>,
+    /// Prepaint measures every open level before WebView2 panels paint, including wider Alt titles.
+    #[cfg(target_os = "windows")]
+    pub(super) cutouts: std::rc::Rc<std::cell::RefCell<Vec<Bounds<Pixels>>>>,
     /// Each command's keybinding label, looked up when the menu showed.
     pub(super) keybindings: HashMap<String, String>,
     /// The pending submenu show or hide.
@@ -163,6 +167,8 @@ impl Workbench {
         self.editor_groups.title_menu_group = None;
         self.keybindings_editor.more_menu_open = false;
         self.context_menu = Some(ContextMenu {
+            #[cfg(target_os = "windows")]
+            cutouts: Default::default(),
             levels: vec![MenuLevel { actions, origin, width, focused: None, parent: None }],
             keybindings,
             submenu_timer: None,
@@ -513,7 +519,23 @@ impl Workbench {
                 }
                 workbench.hide_context_menu(window, cx);
             }));
-        Some(div().absolute().inset_0().track_focus(&menu.focus).child(block).children(panels).into_any_element())
+        let overlay = div().absolute().inset_0().track_focus(&menu.focus).child(block).children(panels);
+        #[cfg(target_os = "windows")]
+        let overlay = {
+            let cutouts = menu.cutouts.clone();
+            let shadow = !self.theme.kind.is_high_contrast();
+            overlay.on_children_prepainted(move |mut bounds, _, _| {
+                // The first child blocks outside clicks. Only the menu levels cut through WebView2.
+                bounds.remove(0);
+                if shadow {
+                    for rect in &mut bounds {
+                        *rect = rect.dilate(px(SHADOW_BLUR));
+                    }
+                }
+                cutouts.replace(bounds);
+            })
+        };
+        Some(overlay.into_any_element())
     }
 
     fn context_menu_panel(&self, menu: &ContextMenu, level: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -538,7 +560,7 @@ impl Workbench {
             .when(high_contrast, |panel| panel.bg(self.color("menu.background")))
             .when(!high_contrast, |panel| {
                 // --vscode-shadow-lg blurs 12px; GPUI's blur_radius is the sigma, half the CSS blur.
-                panel.child(self.frosted_glass("menu.background", RADIUS)).shadow(vec![BoxShadow { color: rgba(0x00000024).into(), offset: point(px(0.), px(0.)), blur_radius: px(6.), spread_radius: px(0.), inset: false }])
+                panel.child(self.frosted_glass("menu.background", RADIUS)).shadow(vec![BoxShadow { color: rgba(0x00000024).into(), offset: point(px(0.), px(0.)), blur_radius: px(SHADOW_BLUR), spread_radius: px(0.), inset: false }])
             })
             .on_modifiers_changed(cx.listener(|workbench, event: &ModifiersChangedEvent, _, cx| {
                 if let Some(menu) = workbench.context_menu.as_mut() {
@@ -685,7 +707,7 @@ fn text_width(text: &str, window: &Window) -> f32 {
 }
 
 /// The border, the bar's padding, the items and the separators.
-pub(super) fn menu_height(actions: &[MenuAction]) -> f32 {
+fn menu_height(actions: &[MenuAction]) -> f32 {
     2. + 2. * BAR_PADDING + actions.iter().map(row_height).sum::<f32>()
 }
 

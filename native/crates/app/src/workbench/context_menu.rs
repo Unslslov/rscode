@@ -53,12 +53,28 @@ pub(super) struct MenuLevel {
 /// An `Action`'s `run`: what a menu item does in place of running its command.
 pub(super) type ItemRun = std::rc::Rc<dyn Fn(&mut Workbench, &mut Window, &mut Context<Workbench>)>;
 
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+pub(super) struct MenuCutouts {
+    window: Option<gpui::WindowId>,
+    bounds: Vec<Bounds<Pixels>>,
+}
+
+#[cfg(target_os = "windows")]
+impl MenuCutouts {
+    pub(super) fn for_window(&self, window: gpui::WindowId) -> &[Bounds<Pixels>] {
+        if self.window == Some(window) { &self.bounds } else { &[] }
+    }
+}
+
 pub struct ContextMenu {
+    /// The panel that opened this menu, independent of later requests and command dispatch.
+    pub(super) webview_panel: Option<String>,
     /// The root menu and its open submenus; keys go to the last.
     pub(super) levels: Vec<MenuLevel>,
     /// Prepaint measures every open level before WebView2 panels paint, including wider Alt titles.
     #[cfg(target_os = "windows")]
-    pub(super) cutouts: std::rc::Rc<std::cell::RefCell<Vec<Bounds<Pixels>>>>,
+    pub(super) cutouts: std::rc::Rc<std::cell::RefCell<MenuCutouts>>,
     /// Each command's keybinding label, looked up when the menu showed.
     pub(super) keybindings: HashMap<String, String>,
     /// The pending submenu show or hide.
@@ -169,6 +185,7 @@ impl Workbench {
         self.context_menu = Some(ContextMenu {
             #[cfg(target_os = "windows")]
             cutouts: Default::default(),
+            webview_panel: None,
             levels: vec![MenuLevel { actions, origin, width, focused: None, parent: None }],
             keybindings,
             submenu_timer: None,
@@ -346,7 +363,9 @@ impl Workbench {
         let Some(menu) = self.context_menu.take() else { return };
         self.extensions_viewlet.menu_store = None;
         self.appearance_editor.menu_terminal = None;
-        self.webview_context_menu_hidden();
+        if let Some(handle) = &menu.webview_panel {
+            self.webview_context_menu_hidden(handle);
+        }
         // The appearance panel's icon search takes the focus inside the menu.
         if menu.focus.contains_focused(window, cx) {
             match &menu.focus_to_return {
@@ -354,8 +373,8 @@ impl Workbench {
                 None => {
                     window.blur(cx);
                     #[cfg(target_os = "windows")]
-                    if window.is_window_active() && menu.args.first().is_some_and(|arg| arg.get("webview").is_some()) {
-                        self.restore_webview_menu_focus(window);
+                    if window.is_window_active() && let Some(handle) = &menu.webview_panel {
+                        self.restore_webview_menu_focus(handle, window);
                     }
                 }
             }
@@ -524,15 +543,16 @@ impl Workbench {
         let overlay = {
             let cutouts = menu.cutouts.clone();
             let shadow = !self.theme.kind.is_high_contrast();
-            overlay.on_children_prepainted(move |mut bounds, _, _| {
+            overlay.on_children_prepainted(move |mut bounds, window, _| {
                 // The first child blocks outside clicks. Only the menu levels cut through WebView2.
                 bounds.remove(0);
                 if shadow {
                     for rect in &mut bounds {
-                        *rect = rect.dilate(px(SHADOW_BLUR));
+                        // Window::paint_drop_shadows reserves three blur radii for the tail.
+                        *rect = rect.dilate(px(SHADOW_BLUR * 3.));
                     }
                 }
-                cutouts.replace(bounds);
+                cutouts.replace(MenuCutouts { window: Some(window.window_handle().window_id()), bounds });
             })
         };
         Some(overlay.into_any_element())

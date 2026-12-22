@@ -100,9 +100,12 @@ fn webview_cutout_follows_alt_title_and_shadow(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let cutout = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| {
         let menu = workbench.context_menu.as_ref().unwrap();
-        let bounds = menu.cutouts.borrow();
+        let cutouts = menu.cutouts.borrow();
+        let owner = cutouts.window.unwrap();
+        assert!(cutouts.for_window(gpui::WindowId::from(owner.as_u64() ^ 1)).is_empty());
+        let bounds = cutouts.for_window(owner);
         assert_eq!(bounds.len(), 1);
-        assert_eq!(bounds[0].origin, menu.levels[0].origin - point(px(6.), px(6.)));
+        assert_eq!(bounds[0].origin, menu.levels[0].origin - point(px(18.), px(18.)));
         bounds[0]
     });
     let normal = cutout(cx);

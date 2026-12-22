@@ -69,6 +69,8 @@ pub struct Host {
     /// The frame last set, in the parent's physical pixels.
     frame: Cell<Option<RECT>>,
     menu_clip: MenuClip,
+    /// Visibility requested by layout, independent of temporary menu clipping failures.
+    placed: Cell<bool>,
     /// The webview was dropped: a controller arriving later is closed at once.
     closed: Cell<bool>,
 }
@@ -107,6 +109,7 @@ impl Host {
         let Some(frame) = self.frame.get() else { return };
         let open = !menus.is_empty() && self.belongs_to(window);
         let holes = menus.iter().filter_map(|menu| menu_cutout(frame, physical(window, *menu)));
+        let was_hidden = self.menu_clip.hidden.get();
         self.menu_clip.update(open, frame, holes, |enabled| {
             // SAFETY: this live child belongs to the host on the window thread.
             let _ = unsafe { EnableWindow(self.hwnd, enabled) };
@@ -118,9 +121,18 @@ impl Host {
             let full = RECT { left: 0, top: 0, right: frame.right - frame.left, bottom: frame.bottom - frame.top };
             set_region(self.hwnd, &[full], holes)
         });
+        if was_hidden != self.menu_clip.hidden.get() {
+            self.sync_visibility();
+        }
     }
 
     fn set_visible(&self, visible: bool) {
+        self.placed.set(visible);
+        self.sync_visibility();
+    }
+
+    fn sync_visibility(&self) {
+        let visible = self.placed.get() && !self.menu_clip.hidden.get();
         // SAFETY: as in `move_to`.
         unsafe {
             if self.requested_visible() == visible {
@@ -153,7 +165,7 @@ pub(super) struct Native {
 impl Native {
     pub(super) fn new(window: &Window, resources: Rc<Resources>, url: String) -> Self {
         let parent = gpui_hwnd(window);
-        let host = Rc::new(Host { hwnd: child_window(parent), controller: RefCell::default(), webview: RefCell::default(), frame: Cell::default(), menu_clip: MenuClip::default(), closed: Cell::default() });
+        let host = Rc::new(Host { hwnd: child_window(parent), controller: RefCell::default(), webview: RefCell::default(), frame: Cell::default(), menu_clip: MenuClip::default(), placed: Cell::default(), closed: Cell::default() });
         create(host.clone(), resources, url);
         Native { host, parent }
     }
@@ -494,6 +506,7 @@ impl ClipView {
 #[derive(Default)]
 struct MenuClip {
     blocked: Cell<bool>,
+    hidden: Cell<bool>,
     region: RefCell<Option<(RECT, Vec<RECT>)>>,
 }
 
@@ -504,7 +517,10 @@ impl MenuClip {
         }
         let next = open.then(|| (frame, holes.collect::<Vec<_>>())).filter(|(_, holes)| !holes.is_empty());
         let changed = *self.region.borrow() != next;
-        if changed && apply(next.as_ref().map_or(&[], |(_, holes)| holes.as_slice())) {
+        let failed = changed && !apply(next.as_ref().map_or(&[], |(_, holes)| holes.as_slice()));
+        // A visible child would cover the menu. Retry on paint, show again on success or dismissal.
+        self.hidden.set(failed && next.is_some());
+        if changed && !failed {
             self.region.replace(next);
         }
     }
@@ -524,9 +540,17 @@ fn failed_menu_region_changes_retry_independently_of_input() {
     let hole = RECT { right: 50, ..frame };
     let unchanged = |_| panic!("unexpected change to input");
     clip.update(true, frame, [hole].into_iter(), |enabled| assert!(!enabled), |_| false);
+    assert!(clip.hidden.get());
     clip.update(true, frame, [hole].into_iter(), unchanged, |holes| holes == [hole]);
+    assert!(!clip.hidden.get());
     assert!(clip.region.borrow().is_some());
+    clip.update(true, frame, [hole, frame].into_iter(), unchanged, |_| false);
+    assert!(clip.hidden.get());
+    clip.update(true, frame, [hole].into_iter(), unchanged, |_| panic!("already installed"));
+    assert!(!clip.hidden.get());
+    clip.update(true, frame, [hole, frame].into_iter(), unchanged, |_| false);
     clip.update(false, frame, std::iter::empty(), |enabled| assert!(enabled), |_| false);
+    assert!(!clip.hidden.get());
     assert!(clip.region.borrow().is_some());
     clip.update(false, frame, std::iter::empty(), unchanged, |holes| holes.is_empty());
     assert!(clip.region.borrow().is_none());

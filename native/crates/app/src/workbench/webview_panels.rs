@@ -978,15 +978,18 @@ impl Workbench {
     /// On Windows the host page leaves paste shortcuts to WebView2.
     /// shortcut: a custom menu's item (`action-menu-item`) with the focus does not count as the active webview editor's.
     pub(super) fn run_in_webview(&mut self, command: &str, args: &[Value]) -> bool {
-        let webview = if args.first().is_some_and(|arg| arg.get("webview").is_some()) {
-            let Some(owner) = self.webview_panels.context_menu_panel.clone() else { return false };
+        // A menu command is consumed even if its page is gone. Falling through would target
+        // whatever Workbench selection received focus when the menu closed.
+        let from_menu = args.first().is_some_and(|arg| arg.get("webview").is_some());
+        let webview = if from_menu {
+            let Some(owner) = self.webview_panels.context_menu_panel.clone() else { return true };
             self.webview_panel_mut(&owner.handle).and_then(|panel| panel.webview.as_mut()).filter(|webview| owner.owns(webview))
         } else {
             let panels = self.webview_panels.panels.iter_mut().filter_map(|panel| panel.webview.as_mut());
             let insets = self.webview_panels.insets.iter_mut().filter_map(|inset| inset.webview.as_mut());
             panels.chain(insets).chain(self.notebook_views.webviews_mut()).find(|webview| webview.has_keyboard())
         };
-        let Some(webview) = webview else { return false };
+        let Some(webview) = webview else { return from_menu };
         webview.edit_command(command);
         true
     }
@@ -1404,6 +1407,11 @@ mod tests {
             workbench.handle_webview_event(WebviewEvent { id: "h2".into(), channel: "did-context-menu".into(), data, read: None }, window, cx);
             assert_eq!(workbench.context_menu.as_ref().unwrap().webview_panel.as_ref().unwrap().handle, "h1");
             assert_eq!(workbench.webview_panels.context_menu_panel.as_ref().unwrap().handle, "h1");
+            // Unit tests have no native page. A stale menu must still claim the action, unlike a shortcut.
+            for command in ["copy", "cut", "paste"] {
+                assert!(workbench.run_in_webview(command, &args));
+                assert!(!workbench.run_in_webview(command, &[]));
+            }
             workbench.handle_webview_event(WebviewEvent { id: "h1".into(), channel: "did-focus".into(), data: Value::Null, read: None }, window, cx);
             assert!(workbench.context_menu.is_some() && window.focused(cx).is_some(), "the right click's late did-focus leaves the focus in the menu");
             #[cfg(target_os = "windows")]
@@ -1421,6 +1429,7 @@ mod tests {
                 let menu = workbench.context_menu.as_ref().unwrap();
                 assert!(menu.menubar && menu.webview_panel.is_none());
                 assert!(workbench.webview_panels.context_menu_panel.is_none());
+                assert!(workbench.run_in_webview("paste", &args));
                 workbench.hide_context_menu(window, cx);
             });
         }

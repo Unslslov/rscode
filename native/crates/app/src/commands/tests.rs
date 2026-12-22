@@ -154,6 +154,29 @@ fn an_argument_that_fails_its_constraint_fails_the_command(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn forwarded_webview_batches_keep_independent_commands_in_order(cx: &mut TestAppContext) {
+    let (workbench, cx, _host) = workbench_with_host(cx);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    workbench.update_in(cx, |workbench, window, cx| {
+        let cut = "editor.action.clipboardCutAction";
+        let copy = "editor.action.clipboardCopyAction";
+        let paste = "editor.action.clipboardPasteAction";
+        for id in ["first", "middle", "last", cut, copy, paste] {
+            let recorded = calls.clone();
+            workbench.commands.register(id, move |_, _, _, _| {
+                recorded.borrow_mut().push(id);
+                Outcome::done()
+            });
+        }
+        let nested = json!({ "command": "runCommands", "args": { "commands": [copy, "middle", paste] } });
+        let batch = json!({ "webview": "preview", "commands": ["first", cut, nested, "last"] });
+        drop(workbench.execute_forwarded_command("runCommands", vec![batch], None, window, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(*calls.borrow(), ["first", "middle", "last"]);
+}
+
+#[gpui::test]
 fn delegated_clipboard_actions_never_substitute_the_current_selection(cx: &mut TestAppContext) {
     let (workbench, cx, _host) = workbench_with_host(cx);
     let id = "editor.action.clipboardCutAction";

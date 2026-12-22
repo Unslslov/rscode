@@ -96,8 +96,12 @@ impl Host {
 
     /// Moving an editor between GPUI windows can leave its child HWND in the original window.
     pub(crate) fn belongs_to(&self, window: &Window) -> bool {
+        self.parent_window() == Some(gpui_hwnd(window))
+    }
+
+    fn parent_window(&self) -> Option<HWND> {
         // SAFETY: the live child and GPUI windows are on this thread.
-        unsafe { GetParent(self.hwnd) }.ok() == Some(gpui_hwnd(window))
+        unsafe { GetParent(self.hwnd) }.ok()
     }
 
     /// WebView2 floats above GPUI. Let GPUI draw only through the menu rectangles and receive
@@ -143,8 +147,8 @@ impl Host {
         !blocked
     }
 
-    pub(crate) fn cancel_pending_focus_in(&self, window: &Window) {
-        if self.menu_clip.pending_focus.get().is_some() && self.belongs_to(window) {
+    pub(crate) fn cancel_pending_focus_for(&self, target: &View) {
+        if self.menu_clip.pending_focus.get().is_some() && self.parent_window().is_some_and(|parent| Some(parent) == target.parent_window()) {
             self.menu_clip.pending_focus.set(None);
         }
     }
@@ -171,8 +175,8 @@ impl Host {
         self.menu_clip.schedule_retry()
     }
 
-    pub(crate) fn menu_retry_needed(&self) -> bool {
-        !self.closed.get() && self.menu_clip.delayed_retry.get() && self.menu_clip.hidden.get()
+    pub(crate) fn take_menu_retry(&self) -> bool {
+        !self.closed.get() && self.menu_clip.take_retry()
     }
 
     fn move_focus(&self) {
@@ -581,12 +585,17 @@ impl MenuClip {
         !self.blocked.get() && self.pending_focus.take().is_some()
     }
 
-    /// One delayed paint after the immediate budget, rearmed on recovery or a new operation.
+    /// At most one timer is outstanding. Release its slot before the next paint so
+    /// another failure can schedule a fresh retry without a tight redraw loop.
     fn schedule_retry(&self) -> bool {
         self.failures.get() > 3 && !self.delayed_retry.replace(true)
     }
 
-    // Limit automatic redraws if Windows keeps refusing the region. Normal paints still retry.
+    fn take_retry(&self) -> bool {
+        self.delayed_retry.take() && self.hidden.get()
+    }
+
+    // Limit immediate redraws while Windows refuses the region.
     fn retry_next_frame(&self) -> bool {
         matches!(self.failures.get(), 1..=3)
     }
@@ -602,7 +611,6 @@ impl MenuClip {
         self.hidden.set(failed);
         let clearing = failed && next.is_none();
         if self.failed_clear.replace(clearing) != clearing || !failed {
-            self.delayed_retry.set(false);
             self.failures.set(0);
         }
         self.failures.set(if failed { self.failures.get().saturating_add(1) } else { 0 });
@@ -676,6 +684,7 @@ fn failed_menu_region_changes_hide_the_panel_until_recovery() {
     assert!(!clip.retry_next_frame());
     assert!(clip.schedule_retry());
     assert!(!clip.schedule_retry());
+    assert!(clip.take_retry());
     clip.update(false, frame, std::iter::empty(), unchanged, |_| false);
     assert!(clip.hidden.get() && clip.blocked.get() && clip.retry_next_frame());
     assert!(clip.region.borrow().is_some());
@@ -685,7 +694,16 @@ fn failed_menu_region_changes_hide_the_panel_until_recovery() {
     assert!(!clip.retry_next_frame());
     assert!(clip.schedule_retry());
     assert!(!clip.schedule_retry());
+    for _ in 0..3 {
+        assert!(clip.take_retry());
+        assert!(!clip.take_retry());
+        clip.update(false, frame, std::iter::empty(), unchanged, |_| false);
+        assert!(clip.schedule_retry());
+        assert!(!clip.schedule_retry());
+    }
     clip.update(false, frame, std::iter::empty(), |enabled| assert!(enabled), |holes| holes.is_empty());
+    assert!(!clip.take_retry());
+    assert!(!clip.schedule_retry());
     assert!(!clip.delayed_retry.get());
     assert!(!clip.hidden.get() && !clip.blocked.get() && !clip.retry_next_frame());
     assert!(clip.region.borrow().is_none());

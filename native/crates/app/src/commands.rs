@@ -13,6 +13,12 @@ use serde_json::{Value, json};
 use crate::workbench::Workbench;
 use crate::workbench::webview_panels::WebviewMenuOwner;
 
+#[derive(Clone)]
+pub(crate) enum WebviewCommandTarget {
+    Page(WebviewMenuOwner),
+    Unavailable,
+}
+
 /// What a command returns: a value now, or one an extension host sends later. Errors are `SerializedError`s.
 pub enum Outcome {
     Ready(Result<Value, Value>),
@@ -127,18 +133,23 @@ impl Workbench {
         self.execute_command_with_owner(id, args, None, window, cx)
     }
 
-    /// Extension RPC only carries JSON. A forwarded WebView clipboard command without its
-    /// original page must never fall back to the current editor selection.
-    pub(crate) fn execute_forwarded_command(&mut self, id: &str, args: Vec<Value>, owner: Option<WebviewMenuOwner>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        if owner.is_none() && args.first().is_some_and(|arg| arg.get("webview").is_some())
-            && matches!(id, "runCommands" | "editor.action.clipboardCutAction" | "editor.action.clipboardCopyAction" | "editor.action.clipboardPasteAction") {
+    /// JSON can identify a webview command but cannot establish which live page sent it.
+    /// Keep that distinction through nested batches, skipping only unsafe clipboard actions.
+    pub(crate) fn execute_forwarded_command(&mut self, id: &str, args: Vec<Value>, target: Option<WebviewCommandTarget>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        let target = target.or_else(|| args.first()?.get("webview").map(|_| WebviewCommandTarget::Unavailable));
+        if matches!(target, Some(WebviewCommandTarget::Unavailable))
+            && matches!(id, "editor.action.clipboardCutAction" | "editor.action.clipboardCopyAction" | "editor.action.clipboardPasteAction") {
             return Outcome::done();
         }
-        self.execute_command_with_owner(id, args, owner, window, cx)
+        self.execute_command_for_target(id, args, target, window, cx)
+    }
+
+    pub(crate) fn execute_command_with_owner(&mut self, id: &str, args: Vec<Value>, owner: Option<WebviewMenuOwner>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        self.execute_command_for_target(id, args, owner.map(WebviewCommandTarget::Page), window, cx)
     }
 
     /// Keep the menu target on this invocation across onCommand activation.
-    pub(crate) fn execute_command_with_owner(&mut self, id: &str, args: Vec<Value>, owner: Option<WebviewMenuOwner>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+    fn execute_command_for_target(&mut self, id: &str, args: Vec<Value>, owner: Option<WebviewCommandTarget>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         self.welcome_command_executed(id);
         self.record_terminal_command(id);
         let side = self.leave_side_group_for(id);
@@ -180,7 +191,7 @@ impl Workbench {
     }
 
     /// Runs a command's handler; the multi-cursor commands then announce the cursors they added.
-    fn run_handler(&mut self, id: &str, handler: &Handler, args: Vec<Value>, owner: Option<WebviewMenuOwner>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+    fn run_handler(&mut self, id: &str, handler: &Handler, args: Vec<Value>, owner: Option<WebviewCommandTarget>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let announced = crate::editor::ANNOUNCES_CURSOR_CHANGE.contains(&id);
         let before = self.editors.active().filter(|_| announced).map(|editor| editor.selections.clone());
         let previous = std::mem::replace(&mut self.webview_panels.context_menu_panel, owner);

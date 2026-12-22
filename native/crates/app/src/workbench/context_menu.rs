@@ -481,6 +481,7 @@ impl Workbench {
             _ => id.clone(),
         };
         let args = menu.args.clone();
+        let webview_owner = menu.webview_panel.clone();
         let item_run = menu.item_runs.get(&id).cloned();
         if let Some(key) = menu.primary_action_storage_key.as_ref().filter(|_| menu.remember_primary_action) {
             self.workspace_storage.lock().unwrap().set(key, id.clone());
@@ -494,6 +495,7 @@ impl Workbench {
         self.hide_context_menu(window, cx);
         self.extensions_viewlet.menu_store = menu_store;
         self.appearance_editor.menu_terminal = menu_terminal;
+        let previous_owner = std::mem::replace(&mut self.webview_panels.context_menu_panel, webview_owner);
         let outcome = match item_run {
             Some(run) => {
                 run(self, window, cx);
@@ -503,6 +505,7 @@ impl Workbench {
         };
         self.extensions_viewlet.menu_store = None;
         self.appearance_editor.menu_terminal = None;
+        self.webview_panels.context_menu_panel = previous_owner;
         if let Some(outcome) = outcome {
             super::keyboard::report_failure(outcome, cx);
         }

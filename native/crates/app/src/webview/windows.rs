@@ -126,6 +126,23 @@ impl Host {
         }
     }
 
+    /// A menu command can request focus before the next paint. Retry a transient clear
+    /// immediately rather than moving focus into a disabled child.
+    pub(crate) fn clear_menu_for_focus(&self, window: &Window) -> bool {
+        if !self.belongs_to(window) {
+            return false;
+        }
+        self.clip_menus(window, &[]);
+        if self.menu_clip.blocked.get() {
+            self.clip_menus(window, &[]);
+        }
+        !self.menu_clip.blocked.get()
+    }
+
+    pub(crate) fn retry_menu_clip(&self) -> bool {
+        self.menu_clip.retry_next_frame()
+    }
+
     fn set_visible(&self, visible: bool) {
         self.placed.set(visible);
         self.sync_visibility();
@@ -507,19 +524,32 @@ impl ClipView {
 struct MenuClip {
     blocked: Cell<bool>,
     hidden: Cell<bool>,
+    failures: Cell<u8>,
+    failed_clear: Cell<bool>,
     region: RefCell<Option<(RECT, Vec<RECT>)>>,
 }
 
 impl MenuClip {
+    // Limit automatic redraws if Windows keeps refusing the region. Normal paints still retry.
+    fn retry_next_frame(&self) -> bool {
+        matches!(self.failures.get(), 1..=3)
+    }
+
     fn update(&self, open: bool, frame: RECT, holes: impl Iterator<Item = RECT>, enable: impl FnOnce(bool), apply: impl FnOnce(&[RECT]) -> bool) {
-        if self.blocked.replace(open) != open {
-            enable(!open);
-        }
         let next = open.then(|| (frame, holes.collect::<Vec<_>>())).filter(|(_, holes)| !holes.is_empty());
         let changed = *self.region.borrow() != next;
         let failed = changed && !apply(next.as_ref().map_or(&[], |(_, holes)| holes.as_slice()));
-        // A visible child would cover the menu. Retry on paint, show again on success or dismissal.
-        self.hidden.set(failed && next.is_some());
+        // A failed clear still leaves a native hole. Do not expose it or accept input through it.
+        self.hidden.set(failed);
+        let clearing = failed && next.is_none();
+        if self.failed_clear.replace(clearing) != clearing {
+            self.failures.set(0);
+        }
+        self.failures.set(if failed { self.failures.get().saturating_add(1) } else { 0 });
+        let blocked = open || failed;
+        if self.blocked.replace(blocked) != blocked {
+            enable(!blocked);
+        }
         if changed && !failed {
             self.region.replace(next);
         }
@@ -534,7 +564,7 @@ fn a_menu_outside_the_host_window_cannot_block_input_or_cut_a_hole() {
 }
 
 #[test]
-fn failed_menu_region_changes_retry_independently_of_input() {
+fn failed_menu_region_changes_hide_the_panel_until_recovery() {
     let clip = MenuClip::default();
     let frame = RECT { right: 100, bottom: 200, ..RECT::default() };
     let hole = RECT { right: 50, ..frame };
@@ -549,10 +579,20 @@ fn failed_menu_region_changes_retry_independently_of_input() {
     clip.update(true, frame, [hole].into_iter(), unchanged, |_| panic!("already installed"));
     assert!(!clip.hidden.get());
     clip.update(true, frame, [hole, frame].into_iter(), unchanged, |_| false);
-    clip.update(false, frame, std::iter::empty(), |enabled| assert!(enabled), |_| false);
-    assert!(!clip.hidden.get());
+    assert!(clip.retry_next_frame());
+    for _ in 0..4 {
+        clip.update(true, frame, [hole, frame].into_iter(), unchanged, |_| false);
+    }
+    assert!(!clip.retry_next_frame());
+    clip.update(false, frame, std::iter::empty(), unchanged, |_| false);
+    assert!(clip.hidden.get() && clip.blocked.get() && clip.retry_next_frame());
     assert!(clip.region.borrow().is_some());
-    clip.update(false, frame, std::iter::empty(), unchanged, |holes| holes.is_empty());
+    for _ in 0..4 {
+        clip.update(false, frame, std::iter::empty(), unchanged, |_| false);
+    }
+    assert!(!clip.retry_next_frame());
+    clip.update(false, frame, std::iter::empty(), |enabled| assert!(enabled), |holes| holes.is_empty());
+    assert!(!clip.hidden.get() && !clip.blocked.get() && !clip.retry_next_frame());
     assert!(clip.region.borrow().is_none());
 }
 

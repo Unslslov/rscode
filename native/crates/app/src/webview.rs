@@ -85,6 +85,8 @@ const HTTP_LOOPBACK_ONLY_RULES: &str = r#"[
 /// `webview-ready` once the page handed over its port.
 #[derive(Debug)]
 pub struct WebviewEvent {
+    /// Set at the bridge before a menu request can outlive the page that posted it.
+    pub(crate) menu_source: Option<WebviewInstance>,
     pub id: String,
     pub channel: String,
     pub data: Value,
@@ -128,7 +130,7 @@ fn pre_dir_on(app_root: &Path, os: Os) -> PathBuf {
 }
 
 /// Panel handles survive recreation. A weak reference identifies one page without keeping it alive.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct WebviewInstance(std::rc::Weak<Resources>);
 
 impl WebviewInstance {
@@ -313,8 +315,11 @@ struct Resources {
 
 impl Resources {
     /// A `{ channel, data }` text the bridge script posted to the native message handler.
-    fn receive(&self, text: &str) {
-        if let Some(event) = host_message(&self.id, text) {
+    fn receive(self: &Rc<Self>, text: &str) {
+        if let Some(mut event) = host_message(&self.id, text) {
+            if event.channel == "did-context-menu" {
+                event.menu_source = Some(WebviewInstance(Rc::downgrade(self)));
+            }
             let _ = self.events.unbounded_send(event);
         }
     }
@@ -359,7 +364,7 @@ impl Resources {
         let path = resource.path.clone();
         let respond = Box::new(move |bytes: Option<Vec<u8>>| respond(resource_response(&path, bytes, range.as_deref())));
         let read = ResourceRead { resource, respond };
-        let _ = self.events.unbounded_send(WebviewEvent { id: self.id.clone(), channel: "load-resource".into(), data: Value::Null, read: Some(read) });
+        let _ = self.events.unbounded_send(WebviewEvent { menu_source: None, id: self.id.clone(), channel: "load-resource".into(), data: Value::Null, read: Some(read) });
         true
     }
 }
@@ -585,7 +590,7 @@ fn host_message(id: &str, text: &str) -> Option<WebviewEvent> {
     let Ok(Value::Object(mut message)) = serde_json::from_str(text) else { return None };
     let channel = message.remove("channel").and_then(|channel| channel.as_str().map(str::to_string)).unwrap_or_default();
     let data = message.remove("data").unwrap_or(Value::Null);
-    Some(WebviewEvent { id: id.to_string(), channel, data, read: None })
+    Some(WebviewEvent { menu_source: None, id: id.to_string(), channel, data, read: None })
 }
 
 /// The answer to a resource load: 404 when the read failed, else the bytes or the byte range asked for.
@@ -969,8 +974,10 @@ mod tests {
     #[test]
     fn recreated_page_with_same_panel_handle_does_not_own_the_menu() {
         let page = || Rc::new(Resources { id: "h1".into(), pre_dir: PathBuf::new(), roots: RefCell::default(), events: futures::channel::mpsc::unbounded().0 });
-        let original = page();
-        let owner = WebviewInstance(Rc::downgrade(&original));
+        let (events, mut queue) = futures::channel::mpsc::unbounded();
+        let original = Rc::new(Resources { id: "h1".into(), pre_dir: PathBuf::new(), roots: RefCell::default(), events });
+        original.receive(r#"{"channel":"did-context-menu"}"#);
+        let owner = queue.try_recv().unwrap().menu_source.unwrap();
         assert!(owner.matches(&WebviewInstance(Rc::downgrade(&original))));
         drop(original);
         let replacement = page();

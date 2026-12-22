@@ -157,7 +157,7 @@ fn an_argument_that_fails_its_constraint_fails_the_command(cx: &mut TestAppConte
 fn forwarded_webview_batches_keep_independent_commands_in_order(cx: &mut TestAppContext) {
     let (workbench, cx, _host) = workbench_with_host(cx);
     let calls = Rc::new(RefCell::new(Vec::new()));
-    workbench.update_in(cx, |workbench, window, cx| {
+    let outcome = workbench.update_in(cx, |workbench, window, cx| {
         let cut = "editor.action.clipboardCutAction";
         let copy = "editor.action.clipboardCopyAction";
         let paste = "editor.action.clipboardPasteAction";
@@ -170,9 +170,11 @@ fn forwarded_webview_batches_keep_independent_commands_in_order(cx: &mut TestApp
         }
         let nested = json!({ "command": "runCommands", "args": { "commands": [copy, "middle", paste] } });
         let batch = json!({ "webview": "preview", "commands": ["first", cut, nested, "last"] });
-        drop(workbench.execute_forwarded_command("runCommands", vec![batch], None, window, cx));
+        workbench.execute_forwarded_command("runCommands", vec![batch], None, window, cx)
     });
     cx.run_until_parked();
+    let Outcome::Pending(mut reply) = outcome else { panic!("expected batch") };
+    assert_eq!(reply.try_recv().unwrap(), Some(Err(super::missing_webview_error())));
     assert_eq!(*calls.borrow(), ["first", "middle", "last"]);
 }
 
@@ -188,7 +190,7 @@ fn delegated_clipboard_actions_never_substitute_the_current_selection(cx: &mut T
             Outcome::done()
         });
         let args = vec![json!({ "webview": "preview" })];
-        drop(workbench.execute_forwarded_command(id, args.clone(), None, window, cx));
+        assert!(matches!(workbench.execute_forwarded_command(id, args.clone(), None, window, cx), Outcome::Ready(Err(_))));
         let forwarded = vec![json!({ "webview": "preview", "commands": [id] })];
         drop(workbench.execute_forwarded_command("runCommands", forwarded, None, window, cx));
         assert!(calls.borrow().is_empty());
@@ -201,11 +203,17 @@ fn delegated_clipboard_actions_never_substitute_the_current_selection(cx: &mut T
 }
 
 #[test]
-fn only_direct_menu_actions_can_reclaim_the_keyboard() {
-    use super::WebviewCommandTarget::{Batch, Page, Unavailable};
+fn clipboard_targets_respect_focus_after_dismissal() {
+    use super::WebviewCommandTarget::{Batch, DeferredPage, Page, Unavailable};
+    let deferred = DeferredPage(Default::default());
+    assert!(deferred.permits_clipboard(false, true, false));
+    assert!(!deferred.permits_clipboard(false, true, true));
+    assert!(!deferred.permits_clipboard(true, true, true));
+    assert!(!deferred.permits_clipboard(true, false, false));
     let batch = Batch(Default::default());
     assert!(batch.permits_clipboard(true, true, false));
-    assert!(!batch.permits_clipboard(false, true, false));
+    assert_eq!(batch.permits_clipboard(false, true, false), cfg!(target_os = "linux"));
+    assert!(!batch.permits_clipboard(false, true, true));
     assert!(!batch.permits_clipboard(true, false, false));
     assert!(!batch.permits_clipboard(true, true, true));
     assert!(Page(Default::default()).permits_clipboard(false, true, false));
@@ -242,6 +250,26 @@ fn nested_clipboard_children_require_focus_after_an_earlier_command_waits(cx: &m
 }
 
 #[gpui::test]
+fn deferred_cut_refuses_a_lost_page_without_falling_back_to_the_editor(cx: &mut TestAppContext) {
+    let (workbench, cx, host) = workbench_with_host(cx);
+    let id = "editor.action.clipboardCutAction";
+    let outcome = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.host.activation_events.insert(format!("onCommand:{id}"));
+        window.blur(cx);
+        let outcome = workbench.execute_command_with_owner(id, vec![], Some(Default::default()), window, cx);
+        window.focus(&workbench.editor_focus, cx);
+        outcome
+    });
+    let Outcome::Pending(mut reply) = outcome else { panic!("expected activation") };
+    for (_, activation) in activations(&host) {
+        activation.send(Ok(Value::Null)).unwrap();
+    }
+    cx.run_until_parked();
+    assert_eq!(reply.try_recv().unwrap(), Some(Err(super::missing_webview_error())));
+    workbench.update_in(cx, |workbench, window, _| assert!(workbench.editor_focus.is_focused(window)));
+}
+
+#[gpui::test]
 fn deferred_clipboard_command_keeps_its_menu_owner_after_focus_changes(cx: &mut TestAppContext) {
     let (workbench, cx, host) = workbench_with_host(cx);
     let id = "editor.action.clipboardCutAction";
@@ -251,7 +279,7 @@ fn deferred_clipboard_command_keeps_its_menu_owner_after_focus_changes(cx: &mut 
     let pending = workbench.update_in(cx, |workbench, window, cx| {
         workbench.host.activation_events.insert(format!("onCommand:{id}"));
         workbench.commands.register(id, move |workbench, _, window, _| {
-            recorded.borrow_mut().push((workbench.editor_focus.is_focused(window), workbench.webview_panels.context_menu_panel.is_some()));
+            recorded.borrow_mut().push((workbench.editor_focus.is_focused(window), matches!(workbench.webview_panels.context_menu_panel, Some(super::WebviewCommandTarget::DeferredPage(_)))));
             Outcome::done()
         });
         window.blur(cx);

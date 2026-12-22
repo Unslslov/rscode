@@ -20,12 +20,12 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{AddScriptToExecuteOnDocumentCreatedCompletedHandler, CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler, NavigationCompletedEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr};
 use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_OR, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_ERROR, RGN_OR, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetWindowLongW, IsChild, RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetParent, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WNDCLASSW, WS_CHILD,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GetParent, GetWindowLongW, IsChild, RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetParent, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WNDCLASSW, WS_CHILD,
     WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, w};
@@ -65,8 +65,7 @@ pub struct Host {
     webview: RefCell<Option<ICoreWebView2>>,
     /// The frame last set, in the parent's physical pixels.
     frame: Cell<Option<RECT>>,
-    /// While a GPUI menu owns input, the host frame and the menu cutouts in child coordinates.
-    menu_clip: RefCell<Option<(RECT, Vec<RECT>)>>,
+    menu_clip: MenuClip,
     /// The webview was dropped: a controller arriving later is closed at once.
     closed: Cell<bool>,
 }
@@ -90,34 +89,32 @@ impl Host {
         unsafe { GetWindowLongW(self.hwnd, GWL_STYLE) & WS_VISIBLE.0 as i32 != 0 }
     }
 
+    /// Moving an editor between GPUI windows can leave its child HWND in the original window.
+    pub(crate) fn belongs_to(&self, window: &Window) -> bool {
+        // SAFETY: the live child and GPUI windows are on this thread.
+        unsafe { GetParent(self.hwnd) }.ok() == Some(gpui_hwnd(window))
+    }
+
     /// WebView2 floats above GPUI. Let GPUI draw only through the menu rectangles and receive
     /// outside clicks to dismiss the menu, leaving the rest of each panel visible.
     pub(crate) fn clip_menus(&self, window: &Window, menus: &[Bounds<Pixels>]) {
-        if menus.is_empty() && self.menu_clip.borrow().is_none() {
+        if menus.is_empty() && !self.menu_clip.blocked.get() && self.menu_clip.region.borrow().is_none() {
             return;
         }
         let Some(frame) = self.frame.get() else { return };
-        let next = (!menus.is_empty()).then(|| {
-            let holes = menus.iter().filter_map(|menu| menu_cutout(frame, physical(window, *menu))).collect::<Vec<_>>();
-            (frame, holes)
-        });
-        if *self.menu_clip.borrow() == next {
-            return;
-        }
-        let was_open = self.menu_clip.borrow().is_some();
-        let was_clipped = self.menu_clip.borrow().as_ref().is_some_and(|(_, holes)| !holes.is_empty());
-        if was_open != next.is_some() {
+        let open = !menus.is_empty() && self.belongs_to(window);
+        let holes = menus.iter().filter_map(|menu| menu_cutout(frame, physical(window, *menu)));
+        self.menu_clip.update(open, frame, holes, |enabled| {
             // SAFETY: this live child belongs to the host on the window thread.
-            let _ = unsafe { EnableWindow(self.hwnd, next.is_none()) };
-        }
-        if let Some((frame, holes)) = next.as_ref().filter(|(_, holes)| !holes.is_empty()) {
+            let _ = unsafe { EnableWindow(self.hwnd, enabled) };
+        }, |holes| {
+            if holes.is_empty() {
+                // SAFETY: remove the system-owned region from this host's child.
+                return unsafe { SetWindowRgn(self.hwnd, None, true) } != 0;
+            }
             let full = RECT { left: 0, top: 0, right: frame.right - frame.left, bottom: frame.bottom - frame.top };
-            set_region(self.hwnd, &[full], holes);
-        } else if was_clipped {
-            // SAFETY: remove the system-owned region from this host's child.
-            let _ = unsafe { SetWindowRgn(self.hwnd, None, true) };
-        }
-        self.menu_clip.replace(next);
+            set_region(self.hwnd, &[full], holes)
+        });
     }
 
     fn set_visible(&self, visible: bool) {
@@ -153,7 +150,7 @@ pub(super) struct Native {
 impl Native {
     pub(super) fn new(window: &Window, resources: Rc<Resources>, url: String) -> Self {
         let parent = gpui_hwnd(window);
-        let host = Rc::new(Host { hwnd: child_window(parent), controller: RefCell::default(), webview: RefCell::default(), frame: Cell::default(), menu_clip: RefCell::default(), closed: Cell::default() });
+        let host = Rc::new(Host { hwnd: child_window(parent), controller: RefCell::default(), webview: RefCell::default(), frame: Cell::default(), menu_clip: MenuClip::default(), closed: Cell::default() });
         create(host.clone(), resources, url);
         Native { host, parent }
     }
@@ -469,11 +466,54 @@ impl ClipView {
         webview.move_to(physical(window, webview_frame));
         let rects: Vec<RECT> = hit_rects.into_iter().map(|rect| physical(window, rect)).collect();
         let hole = hole.map(|hole| physical(window, hole));
-        if self.shape.borrow().as_ref() != Some(&(rects.clone(), hole)) {
-            set_region(self.hwnd, &rects, hole.as_slice());
+        let changed = self.shape.borrow().as_ref() != Some(&(rects.clone(), hole));
+        if changed && set_region(self.hwnd, &rects, hole.as_slice()) {
             *self.shape.borrow_mut() = Some((rects, hole));
         }
     }
+}
+
+/// Input follows the menu even when Windows rejects a region change. Cache only the region
+/// Windows accepted so a later paint can retry, including after dismissal.
+#[derive(Default)]
+struct MenuClip {
+    blocked: Cell<bool>,
+    region: RefCell<Option<(RECT, Vec<RECT>)>>,
+}
+
+impl MenuClip {
+    fn update(&self, open: bool, frame: RECT, holes: impl Iterator<Item = RECT>, enable: impl FnOnce(bool), apply: impl FnOnce(&[RECT]) -> bool) {
+        if self.blocked.replace(open) != open {
+            enable(!open);
+        }
+        let next = open.then(|| (frame, holes.collect::<Vec<_>>())).filter(|(_, holes)| !holes.is_empty());
+        let changed = *self.region.borrow() != next;
+        if changed && apply(next.as_ref().map_or(&[], |(_, holes)| holes.as_slice())) {
+            self.region.replace(next);
+        }
+    }
+}
+
+#[test]
+fn a_menu_outside_the_host_window_cannot_block_input_or_cut_a_hole() {
+    let clip = MenuClip::default();
+    let frame = RECT { right: 100, bottom: 200, ..RECT::default() };
+    clip.update(false, frame, [frame].into_iter(), |_| panic!("unexpected input change"), |_| panic!("unexpected region change"));
+}
+
+#[test]
+fn failed_menu_region_changes_retry_independently_of_input() {
+    let clip = MenuClip::default();
+    let frame = RECT { right: 100, bottom: 200, ..RECT::default() };
+    let hole = RECT { right: 50, ..frame };
+    let unchanged = |_| panic!("unexpected change to input");
+    clip.update(true, frame, [hole].into_iter(), |enabled| assert!(!enabled), |_| false);
+    clip.update(true, frame, [hole].into_iter(), unchanged, |holes| holes == [hole]);
+    assert!(clip.region.borrow().is_some());
+    clip.update(false, frame, std::iter::empty(), |enabled| assert!(enabled), |_| false);
+    assert!(clip.region.borrow().is_some());
+    clip.update(false, frame, std::iter::empty(), unchanged, |holes| holes.is_empty());
+    assert!(clip.region.borrow().is_none());
 }
 
 fn menu_cutout(frame: RECT, menu: RECT) -> Option<RECT> {
@@ -495,24 +535,27 @@ fn menu_only_cuts_the_overlapping_part_of_each_panel() {
     assert_eq!(menu_cutout(RECT { bottom: 125, ..panel }, submenu), None);
 }
 
-fn set_region(hwnd: HWND, rects: &[RECT], holes: &[RECT]) {
+fn set_region(hwnd: HWND, rects: &[RECT], holes: &[RECT]) -> bool {
     // SAFETY: GDI regions this function owns until SetWindowRgn takes the combined one.
     unsafe {
         let region = CreateRectRgn(0, 0, 0, 0);
+        if region.is_invalid() {
+            return false;
+        }
         let combine = |rect: &RECT, mode| {
             let part = CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom);
-            CombineRgn(Some(region), Some(region), Some(part), mode);
+            if part.is_invalid() {
+                return false;
+            }
+            let result = CombineRgn(Some(region), Some(region), Some(part), mode);
             let _ = DeleteObject(part.into());
+            result != RGN_ERROR
         };
-        for rect in rects {
-            combine(rect, RGN_OR);
+        if rects.iter().all(|rect| combine(rect, RGN_OR)) && holes.iter().all(|hole| combine(hole, RGN_DIFF)) && SetWindowRgn(hwnd, Some(region), true) != 0 {
+            return true;
         }
-        for hole in holes {
-            combine(hole, RGN_DIFF);
-        }
-        if SetWindowRgn(hwnd, Some(region), true) == 0 {
-            let _ = DeleteObject(region.into());
-        }
+        let _ = DeleteObject(region.into());
+        false
     }
 }
 

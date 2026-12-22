@@ -111,7 +111,21 @@ pub struct Webview {
     pending: Option<Vec<String>>,
 }
 
+/// Panel handles survive recreation. A weak reference identifies one page without keeping it alive.
+#[derive(Clone)]
+pub(crate) struct WebviewInstance(std::rc::Weak<Resources>);
+
+impl WebviewInstance {
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
 impl Webview {
+    pub(crate) fn instance(&self) -> WebviewInstance {
+        WebviewInstance(Rc::downgrade(&self.resources))
+    }
+
     /// A hidden webview over `window` loading the host page; `origin` is the webview's `this.origin`, the salt of its host name.
     pub fn new(window: &gpui::Window, id: &str, origin: &str, extension_id: &str, pre_dir: PathBuf, roots: Vec<files::Resource>, events: UnboundedSender<WebviewEvent>) -> Self {
         let resources = Rc::new(Resources { id: id.to_string(), pre_dir, roots: RefCell::new(roots), events });
@@ -907,6 +921,17 @@ const FIND_SCRIPT: &str = r#"(theme, icons, labels) => {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recreated_page_with_same_panel_handle_does_not_own_the_menu() {
+        let page = || Rc::new(Resources { id: "h1".into(), pre_dir: PathBuf::new(), roots: RefCell::default(), events: futures::channel::mpsc::unbounded().0 });
+        let original = page();
+        let owner = WebviewInstance(Rc::downgrade(&original));
+        assert!(owner.matches(&WebviewInstance(Rc::downgrade(&original))));
+        drop(original);
+        let replacement = page();
+        assert!(!owner.matches(&WebviewInstance(Rc::downgrade(&replacement))));
+    }
 
     #[test]
     fn host_messages_use_the_origin_assigned_to_the_view() {

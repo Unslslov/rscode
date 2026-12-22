@@ -69,7 +69,7 @@ impl MenuCutouts {
 
 pub struct ContextMenu {
     /// The panel that opened this menu, independent of later requests and command dispatch.
-    pub(super) webview_panel: Option<String>,
+    pub(super) webview_panel: Option<super::webview_panels::WebviewMenuOwner>,
     /// The root menu and its open submenus; keys go to the last.
     pub(super) levels: Vec<MenuLevel>,
     /// Prepaint measures every open level before WebView2 panels paint, including wider Alt titles.
@@ -153,6 +153,7 @@ impl Workbench {
         if actions.is_empty() {
             return;
         }
+        self.dismiss_replaced_webview_menu();
         let mut keybindings = HashMap::new();
         self.collect_menu_keybindings(&actions, keybinding_commands, context, &mut keybindings);
         let width = menu_width(&actions, &keybindings, window);
@@ -363,8 +364,8 @@ impl Workbench {
         let Some(menu) = self.context_menu.take() else { return };
         self.extensions_viewlet.menu_store = None;
         self.appearance_editor.menu_terminal = None;
-        if let Some(handle) = &menu.webview_panel {
-            self.webview_context_menu_hidden(handle);
+        if let Some(owner) = &menu.webview_panel {
+            self.webview_context_menu_hidden(owner);
         }
         // The appearance panel's icon search takes the focus inside the menu.
         if menu.focus.contains_focused(window, cx) {
@@ -373,8 +374,8 @@ impl Workbench {
                 None => {
                     window.blur(cx);
                     #[cfg(target_os = "windows")]
-                    if window.is_window_active() && let Some(handle) = &menu.webview_panel {
-                        self.restore_webview_menu_focus(handle, window);
+                    if window.is_window_active() && let Some(owner) = &menu.webview_panel {
+                        self.restore_webview_menu_focus(owner, window);
                     }
                 }
             }

@@ -16,7 +16,19 @@ use crate::workbench::webview_panels::WebviewMenuOwner;
 #[derive(Clone)]
 pub(crate) enum WebviewCommandTarget {
     Page(WebviewMenuOwner),
+    /// A child can run long after the menu closed. It may edit only the still-focused page.
+    Batch(WebviewMenuOwner),
     Unavailable,
+}
+
+impl WebviewCommandTarget {
+    pub(crate) fn permits_clipboard(&self, page_focused: bool, active_window: bool, workbench_focused: bool) -> bool {
+        match self {
+            Self::Page(_) => true,
+            Self::Batch(_) => page_focused && active_window && !workbench_focused,
+            Self::Unavailable => false,
+        }
+    }
 }
 
 /// What a command returns: a value now, or one an extension host sends later. Errors are `SerializedError`s.
@@ -220,7 +232,10 @@ impl Workbench {
                 return Outcome::done();
             }
             let (sender, receiver) = oneshot::channel();
-            let owner = workbench.webview_panels.context_menu_panel.clone();
+            let owner = workbench.webview_panels.context_menu_panel.clone().map(|target| match target {
+                WebviewCommandTarget::Page(page) => WebviewCommandTarget::Batch(page),
+                other => other,
+            });
             cx.spawn_in(window, async move |workbench, cx| {
                 for (id, args) in commands {
                     let Ok(outcome) = workbench.update_in(cx, |workbench, window, cx| workbench.execute_forwarded_command(&id, args, owner.clone(), window, cx)) else { return };

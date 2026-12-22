@@ -644,6 +644,10 @@ impl Workbench {
             // when the user has already switched back before the next retry paint.
             #[cfg(target_os = "windows")]
             if event.channel == "did-focus" {
+                // A poll queued before a later focus change must not take the keyboard back.
+                if !page.has_keyboard() {
+                    return;
+                }
                 self.cancel_pending_panel_focus(&page.view());
             }
         }
@@ -1029,7 +1033,7 @@ impl Workbench {
     /// index.html `handleInnerKeydown` prevents these keys except Select All and forwards them as `did-keydown`.
     /// On Windows the host page leaves paste shortcuts to WebView2.
     /// shortcut: a custom menu's item (`action-menu-item`) with the focus does not count as the active webview editor's.
-    pub(super) fn run_in_webview(&mut self, command: &str, args: &[Value]) -> bool {
+    pub(super) fn run_in_webview(&mut self, command: &str, args: &[Value], window: &Window, cx: &App) -> bool {
         // A menu command is consumed even if its page is gone. Falling through would target
         // whatever Workbench selection received focus when the menu closed.
         // runCommands children may have no arguments of their own.
@@ -1038,8 +1042,15 @@ impl Workbench {
             return false;
         }
         let webview = if from_menu {
-            let Some(WebviewCommandTarget::Page(owner)) = self.webview_panels.context_menu_panel.clone() else { return true };
-            self.webview_panel_mut(&owner.handle).and_then(|panel| panel.webview.as_mut()).filter(|webview| owner.owns(webview))
+            let Some(target) = self.webview_panels.context_menu_panel.as_ref() else { return true };
+            let (WebviewCommandTarget::Page(owner) | WebviewCommandTarget::Batch(owner)) = target else { return true };
+            // GPUI may have taken focus before the next layout releases the Windows child.
+            let workbench_focused = cfg!(target_os = "windows") && window.focused(cx).is_some();
+            // Check at execution, after any previous commands and extension activation. Consume
+            // a stale action without editing either the old page or the newly focused editor.
+            self.webview_panels.panels.iter_mut().find(|panel| panel.handle == owner.handle)
+                .and_then(|panel| panel.webview.as_mut())
+                .filter(|page| owner.owns(page) && target.permits_clipboard(page.has_keyboard(), window.is_window_active(), workbench_focused))
         } else {
             let panels = self.webview_panels.panels.iter_mut().filter_map(|panel| panel.webview.as_mut());
             let insets = self.webview_panels.insets.iter_mut().filter_map(|inset| inset.webview.as_mut());
@@ -1461,12 +1472,12 @@ mod tests {
             workbench.handle_webview_event(WebviewEvent { page_source: None, id: "h2".into(), channel: "did-context-menu".into(), data, read: None }, window, cx);
             assert_eq!(workbench.context_menu.as_ref().unwrap().webview_panel.as_ref().unwrap().handle, "h1");
             assert!(workbench.webview_panels.context_menu_panel.is_none());
-            assert!(!workbench.run_in_webview("copy", &args));
+            assert!(!workbench.run_in_webview("copy", &args, window, cx));
             workbench.webview_panels.context_menu_panel = workbench.context_menu.as_ref().unwrap().webview_panel.clone().map(WebviewCommandTarget::Page);
             // Unit tests have no native page. A stale menu must still claim the action, unlike a shortcut.
             for command in ["copy", "cut", "paste"] {
-                assert!(workbench.run_in_webview(command, &args));
-                assert!(workbench.run_in_webview(command, &[]));
+                assert!(workbench.run_in_webview(command, &args, window, cx));
+                assert!(workbench.run_in_webview(command, &[], window, cx));
             }
             workbench.webview_panels.context_menu_panel = None;
             workbench.handle_webview_event(WebviewEvent { page_source: None, id: "h1".into(), channel: "did-focus".into(), data: Value::Null, read: None }, window, cx);
@@ -1486,7 +1497,7 @@ mod tests {
                 let menu = workbench.context_menu.as_ref().unwrap();
                 assert!(menu.menubar && menu.webview_panel.is_none());
                 assert!(workbench.webview_panels.context_menu_panel.is_none());
-                assert!(!workbench.run_in_webview("paste", &args));
+                assert!(!workbench.run_in_webview("paste", &args, window, cx));
                 workbench.hide_context_menu(window, cx);
             });
         }

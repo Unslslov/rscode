@@ -200,6 +200,47 @@ fn delegated_clipboard_actions_never_substitute_the_current_selection(cx: &mut T
     assert_eq!(*calls.borrow(), [false, true, true]);
 }
 
+#[test]
+fn only_direct_menu_actions_can_reclaim_the_keyboard() {
+    use super::WebviewCommandTarget::{Batch, Page, Unavailable};
+    let batch = Batch(Default::default());
+    assert!(batch.permits_clipboard(true, true, false));
+    assert!(!batch.permits_clipboard(false, true, false));
+    assert!(!batch.permits_clipboard(true, false, false));
+    assert!(!batch.permits_clipboard(true, true, true));
+    assert!(Page(Default::default()).permits_clipboard(false, true, false));
+    assert!(!Unavailable.permits_clipboard(true, true, false));
+}
+
+#[gpui::test]
+fn nested_clipboard_children_require_focus_after_an_earlier_command_waits(cx: &mut TestAppContext) {
+    let (workbench, cx, _host) = workbench_with_host(cx);
+    let (resume, wait) = oneshot::channel();
+    let wait = RefCell::new(Some(wait));
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let recorded = calls.clone();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.commands.register("test.wait", move |_, _, _, _| Outcome::Pending(wait.borrow_mut().take().unwrap()));
+        let cut = "editor.action.clipboardCutAction";
+        workbench.commands.register(cut, move |workbench, args, window, _| {
+            assert!(args.is_empty());
+            assert!(matches!(workbench.webview_panels.context_menu_panel, Some(super::WebviewCommandTarget::Batch(_))));
+            recorded.borrow_mut().push(workbench.editor_focus.is_focused(window));
+            Outcome::done()
+        });
+        let nested = json!({ "command": "runCommands", "args": { "commands": [cut] } });
+        let batch = json!({ "commands": ["test.wait", cut, nested] });
+        window.blur(cx);
+        drop(workbench.execute_command_with_owner("runCommands", vec![batch], Some(Default::default()), window, cx));
+    });
+    cx.run_until_parked();
+    assert!(calls.borrow().is_empty());
+    workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.editor_focus, cx));
+    resume.send(Ok(Value::Null)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(*calls.borrow(), [true, true]);
+}
+
 #[gpui::test]
 fn deferred_clipboard_command_keeps_its_menu_owner_after_focus_changes(cx: &mut TestAppContext) {
     let (workbench, cx, host) = workbench_with_host(cx);

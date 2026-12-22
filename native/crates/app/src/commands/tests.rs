@@ -154,6 +154,30 @@ fn an_argument_that_fails_its_constraint_fails_the_command(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn delegated_clipboard_actions_never_substitute_the_current_selection(cx: &mut TestAppContext) {
+    let (workbench, cx, _host) = workbench_with_host(cx);
+    let id = "editor.action.clipboardCutAction";
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let recorded = calls.clone();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.commands.register(id, move |workbench, _, _, _| {
+            recorded.borrow_mut().push(workbench.webview_panels.context_menu_panel.is_some());
+            Outcome::done()
+        });
+        let args = vec![json!({ "webview": "preview" })];
+        drop(workbench.execute_forwarded_command(id, args.clone(), None, window, cx));
+        let forwarded = vec![json!({ "webview": "preview", "commands": [id] })];
+        drop(workbench.execute_forwarded_command("runCommands", forwarded, None, window, cx));
+        assert!(calls.borrow().is_empty());
+        drop(workbench.execute_command(id, args, window, cx));
+        let children = vec![json!({ "commands": [id, { "command": id, "args": { "webview": "preview" } }] })];
+        drop(workbench.execute_command_with_owner("runCommands", children, Some(Default::default()), window, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(*calls.borrow(), [false, true, true]);
+}
+
+#[gpui::test]
 fn deferred_clipboard_command_keeps_its_menu_owner_after_focus_changes(cx: &mut TestAppContext) {
     let (workbench, cx, host) = workbench_with_host(cx);
     let id = "editor.action.clipboardCutAction";

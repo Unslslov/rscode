@@ -132,24 +132,32 @@ impl Host {
         if !self.belongs_to(window) {
             return false;
         }
+        // SAFETY: GetFocus queries this UI thread. The handle is only compared, never dereferenced.
+        let previous = unsafe { GetFocus() };
         self.clip_menus(window, &[]);
         if self.menu_clip.blocked.get() {
             self.clip_menus(window, &[]);
         }
         let blocked = self.menu_clip.blocked.get();
-        self.menu_clip.pending_focus.set(blocked);
+        self.menu_clip.pending_focus.set(blocked.then_some(previous));
         !blocked
     }
 
+    pub(crate) fn cancel_pending_focus_in(&self, window: &Window) {
+        if self.menu_clip.pending_focus.get().is_some() && self.belongs_to(window) {
+            self.menu_clip.pending_focus.set(None);
+        }
+    }
+
     pub(crate) fn restore_pending_focus(&self, window: &Window, cx: &gpui::App) {
-        if !self.menu_clip.pending_focus.get() {
+        if self.menu_clip.pending_focus.get().is_none() {
             return;
         }
         // Another editor or native child may have taken focus during the retries.
         // SAFETY: GetFocus queries the calling thread only.
         let current = unsafe { GetFocus() };
         let eligible = !self.closed.get() && self.placed.get() && window.is_window_active()
-            && window.focused(cx).is_none() && self.belongs_to(window) && current == gpui_hwnd(window);
+            && window.focused(cx).is_none() && self.belongs_to(window) && self.menu_clip.focus_unchanged(current, gpui_hwnd(window));
         if self.menu_clip.take_pending_focus(eligible) {
             self.move_focus();
         }
@@ -157,6 +165,14 @@ impl Host {
 
     pub(crate) fn retry_menu_clip(&self) -> bool {
         self.menu_clip.retry_next_frame()
+    }
+
+    pub(crate) fn schedule_menu_retry(&self) -> bool {
+        self.menu_clip.schedule_retry()
+    }
+
+    pub(crate) fn menu_retry_needed(&self) -> bool {
+        !self.closed.get() && self.menu_clip.delayed_retry.get() && self.menu_clip.hidden.get()
     }
 
     fn move_focus(&self) {
@@ -229,7 +245,7 @@ impl Native {
 
     /// Gives the keyboard back to GPUI's window.
     pub(super) fn release_keyboard(&self) {
-        self.host.menu_clip.pending_focus.set(false);
+        self.host.menu_clip.pending_focus.set(None);
         if self.has_keyboard() {
             // SAFETY: GPUI's window, alive while its webviews are.
             let _ = unsafe { SetFocus(Some(self.parent)) };
@@ -548,16 +564,26 @@ struct MenuClip {
     failures: Cell<u8>,
     failed_clear: Cell<bool>,
     /// Owned by this native host only. A replacement starts without a focus request.
-    pending_focus: Cell<bool>,
+    pending_focus: Cell<Option<HWND>>,
+    delayed_retry: Cell<bool>,
     region: RefCell<Option<(RECT, Vec<RECT>)>>,
 }
 
 impl MenuClip {
+    fn focus_unchanged(&self, current: HWND, parent: HWND) -> bool {
+        current == parent || self.pending_focus.get() == Some(current)
+    }
+
     fn take_pending_focus(&self, eligible: bool) -> bool {
         if !eligible {
-            self.pending_focus.set(false);
+            self.pending_focus.set(None);
         }
-        !self.blocked.get() && self.pending_focus.replace(false)
+        !self.blocked.get() && self.pending_focus.take().is_some()
+    }
+
+    /// One delayed paint after the immediate budget, rearmed on recovery or a new operation.
+    fn schedule_retry(&self) -> bool {
+        self.failures.get() > 3 && !self.delayed_retry.replace(true)
     }
 
     // Limit automatic redraws if Windows keeps refusing the region. Normal paints still retry.
@@ -567,7 +593,7 @@ impl MenuClip {
 
     fn update(&self, open: bool, frame: RECT, holes: impl Iterator<Item = RECT>, enable: impl FnOnce(bool), apply: impl FnOnce(&[RECT]) -> bool) {
         if open {
-            self.pending_focus.set(false);
+            self.pending_focus.set(None);
         }
         let next = open.then(|| (frame, holes.collect::<Vec<_>>())).filter(|(_, holes)| !holes.is_empty());
         let changed = *self.region.borrow() != next;
@@ -575,7 +601,8 @@ impl MenuClip {
         // A failed clear still leaves a native hole. Do not expose it or accept input through it.
         self.hidden.set(failed);
         let clearing = failed && next.is_none();
-        if self.failed_clear.replace(clearing) != clearing {
+        if self.failed_clear.replace(clearing) != clearing || !failed {
+            self.delayed_retry.set(false);
             self.failures.set(0);
         }
         self.failures.set(if failed { self.failures.get().saturating_add(1) } else { 0 });
@@ -597,6 +624,18 @@ fn a_menu_outside_the_host_window_cannot_block_input_or_cut_a_hole() {
 }
 
 #[test]
+fn a_sibling_focused_before_the_request_does_not_cancel_it() {
+    let clip = MenuClip::default();
+    let sibling = HWND(std::ptr::without_provenance_mut(1));
+    let parent = HWND(std::ptr::without_provenance_mut(2));
+    let other = HWND(std::ptr::without_provenance_mut(3));
+    clip.pending_focus.set(Some(sibling));
+    assert!(clip.focus_unchanged(sibling, parent));
+    assert!(clip.focus_unchanged(parent, parent));
+    assert!(!clip.focus_unchanged(other, parent));
+}
+
+#[test]
 fn a_recovered_host_returns_focus_once_unless_focus_moved() {
     for eligible in [true, false] {
         let clip = MenuClip::default();
@@ -605,7 +644,7 @@ fn a_recovered_host_returns_focus_once_unless_focus_moved() {
         for _ in 0..2 {
             clip.update(false, frame, std::iter::empty(), |_| {}, |_| false);
         }
-        clip.pending_focus.set(clip.blocked.get());
+        clip.pending_focus.set(clip.blocked.get().then_some(HWND::default()));
         assert!(!clip.take_pending_focus(eligible));
         clip.update(false, frame, std::iter::empty(), |enabled| assert!(enabled), |_| true);
         assert!(!MenuClip::default().take_pending_focus(true));
@@ -635,6 +674,8 @@ fn failed_menu_region_changes_hide_the_panel_until_recovery() {
         clip.update(true, frame, [hole, frame].into_iter(), unchanged, |_| false);
     }
     assert!(!clip.retry_next_frame());
+    assert!(clip.schedule_retry());
+    assert!(!clip.schedule_retry());
     clip.update(false, frame, std::iter::empty(), unchanged, |_| false);
     assert!(clip.hidden.get() && clip.blocked.get() && clip.retry_next_frame());
     assert!(clip.region.borrow().is_some());
@@ -642,7 +683,10 @@ fn failed_menu_region_changes_hide_the_panel_until_recovery() {
         clip.update(false, frame, std::iter::empty(), unchanged, |_| false);
     }
     assert!(!clip.retry_next_frame());
+    assert!(clip.schedule_retry());
+    assert!(!clip.schedule_retry());
     clip.update(false, frame, std::iter::empty(), |enabled| assert!(enabled), |holes| holes.is_empty());
+    assert!(!clip.delayed_retry.get());
     assert!(!clip.hidden.get() && !clip.blocked.get() && !clip.retry_next_frame());
     assert!(clip.region.borrow().is_none());
 }

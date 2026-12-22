@@ -355,6 +355,16 @@ impl Workbench {
                             view.restore_pending_focus(window, cx);
                             if view.retry_menu_clip() {
                                 super::part_view::redraw_after_frame(window, cx);
+                            } else if view.schedule_menu_retry() {
+                                let target = window.current_view();
+                                let host = Rc::downgrade(&view);
+                                let timer = cx.background_executor().timer(std::time::Duration::from_millis(150));
+                                cx.spawn(async move |cx| {
+                                    timer.await;
+                                    if host.upgrade().is_some_and(|host| host.menu_retry_needed()) {
+                                        cx.update(|cx| cx.notify(target));
+                                    }
+                                }).detach();
                             }
                         }
                     },
@@ -774,13 +784,28 @@ impl Workbench {
         }
     }
 
+    /// Only the latest focus request in a window may survive a failed native menu clear.
+    #[cfg(target_os = "windows")]
+    fn prepare_panel_focus(&self, webview: &Webview, window: &Window) -> bool {
+        let target = webview.view();
+        if !target.belongs_to(window) {
+            return false;
+        }
+        for panel in &self.webview_panels.panels {
+            if let Some(page) = &panel.webview {
+                page.view().cancel_pending_focus_in(window);
+            }
+        }
+        target.clear_menu_for_focus(window)
+    }
+
     /// Focuses the panel's webview, or does once it is created on the next render.
     pub(super) fn focus_webview_panel(&mut self, handle: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.update_webview_panels(window, cx);
         // A menubar command can focus a panel before the first paint after dismissal.
         #[cfg(target_os = "windows")]
-        if self.context_menu.is_none() && let Some(webview) = self.webview_panel_mut(handle).and_then(|panel| panel.webview.as_ref())
-            && !webview.view().clear_menu_for_focus(window) {
+        if self.context_menu.is_none() && let Some(webview) = self.webview_panels.panels.iter().find(|panel| panel.handle == handle).and_then(|panel| panel.webview.as_ref())
+            && !self.prepare_panel_focus(webview, window) {
             if webview.view().belongs_to(window) {
                 window.blur(cx);
                 cx.notify();
@@ -994,7 +1019,11 @@ impl Workbench {
     pub(super) fn run_in_webview(&mut self, command: &str, args: &[Value]) -> bool {
         // A menu command is consumed even if its page is gone. Falling through would target
         // whatever Workbench selection received focus when the menu closed.
-        let from_menu = args.first().is_some_and(|arg| arg.get("webview").is_some());
+        // runCommands children may have no arguments of their own.
+        let from_menu = self.webview_panels.context_menu_panel.is_some() && matches!(command, "cut" | "copy" | "paste");
+        if !from_menu && args.first().is_some_and(|arg| arg.get("webview").is_some()) {
+            return false;
+        }
         let webview = if from_menu {
             let Some(owner) = self.webview_panels.context_menu_panel.clone() else { return false };
             self.webview_panel_mut(&owner.handle).and_then(|panel| panel.webview.as_mut()).filter(|webview| owner.owns(webview))
@@ -1013,7 +1042,7 @@ impl Workbench {
     #[cfg(target_os = "windows")]
     pub(super) fn restore_webview_menu_focus(&self, owner: &WebviewMenuOwner, window: &Window) {
         let Some(panel) = self.webview_panels.panels.iter().find(|panel| panel.handle == owner.handle && !panel.covered) else { return };
-        if let Some(webview) = &panel.webview && owner.owns(webview) && webview.view().clear_menu_for_focus(window) {
+        if let Some(webview) = &panel.webview && owner.owns(webview) && self.prepare_panel_focus(webview, window) {
             webview.take_keyboard();
         }
     }
@@ -1424,7 +1453,7 @@ mod tests {
             // Unit tests have no native page. A stale menu must still claim the action, unlike a shortcut.
             for command in ["copy", "cut", "paste"] {
                 assert!(workbench.run_in_webview(command, &args));
-                assert!(!workbench.run_in_webview(command, &[]));
+                assert!(workbench.run_in_webview(command, &[]));
             }
             workbench.webview_panels.context_menu_panel = None;
             workbench.handle_webview_event(WebviewEvent { menu_source: None, id: "h1".into(), channel: "did-focus".into(), data: Value::Null, read: None }, window, cx);

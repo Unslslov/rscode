@@ -132,7 +132,7 @@ fn route(proxy: &str, method: &str) -> Option<(Path, Handler)> {
             if retry && !args.is_empty() && workbench.commands.get(&id).is_none() {
                 return retry_after_activation(workbench.host.activate_by_event(&format!("onCommand:{id}")), cx);
             }
-            workbench.execute_command(&id, args, window, cx)
+            workbench.execute_forwarded_command(&id, args, None, window, cx)
         }),
         ("MainThreadCommands", "$getCommands") => (Forwarded, |workbench, _, _, _| Outcome::Ready(Ok(json!(workbench.commands.ids().collect::<Vec<_>>())))),
         ("MainThreadCommands", _) => (Forwarded, unknown_method),

@@ -127,6 +127,16 @@ impl Workbench {
         self.execute_command_with_owner(id, args, None, window, cx)
     }
 
+    /// Extension RPC only carries JSON. A forwarded WebView clipboard command without its
+    /// original page must never fall back to the current editor selection.
+    pub(crate) fn execute_forwarded_command(&mut self, id: &str, args: Vec<Value>, owner: Option<WebviewMenuOwner>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        if owner.is_none() && args.first().is_some_and(|arg| arg.get("webview").is_some())
+            && matches!(id, "runCommands" | "editor.action.clipboardCutAction" | "editor.action.clipboardCopyAction" | "editor.action.clipboardPasteAction") {
+            return Outcome::done();
+        }
+        self.execute_command_with_owner(id, args, owner, window, cx)
+    }
+
     /// Keep the menu target on this invocation across onCommand activation.
     pub(crate) fn execute_command_with_owner(&mut self, id: &str, args: Vec<Value>, owner: Option<WebviewMenuOwner>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         self.welcome_command_executed(id);
@@ -199,9 +209,10 @@ impl Workbench {
                 return Outcome::done();
             }
             let (sender, receiver) = oneshot::channel();
+            let owner = workbench.webview_panels.context_menu_panel.clone();
             cx.spawn_in(window, async move |workbench, cx| {
                 for (id, args) in commands {
-                    let Ok(outcome) = workbench.update_in(cx, |workbench, window, cx| workbench.execute_command(&id, args, window, cx)) else { return };
+                    let Ok(outcome) = workbench.update_in(cx, |workbench, window, cx| workbench.execute_forwarded_command(&id, args, owner.clone(), window, cx)) else { return };
                     let result = match outcome {
                         Outcome::Ready(result) => result,
                         Outcome::Pending(pending) => pending.await.unwrap_or(Ok(Value::Null)),

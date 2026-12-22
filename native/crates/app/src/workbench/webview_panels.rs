@@ -39,6 +39,13 @@ fn preserve_native_focus(unchanged_focus: bool, menu_open: bool, native_focused:
     unchanged_focus && !menu_open && native_focused
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn normalize_webview_menu_focus(native_focused: bool, window: &mut Window, cx: &mut Context<Workbench>) {
+    if native_focused {
+        window.blur(cx);
+    }
+}
+
 #[derive(Default)]
 pub struct WebviewPanels {
     pub(super) panels: Vec<WebviewPanel>,
@@ -786,6 +793,10 @@ impl Workbench {
                 let mut owner = WebviewMenuOwner { handle: event.id, instance: None };
                 if let Some(webview) = self.webview_panel_mut(&owner.handle).and_then(|panel| panel.webview.as_mut()) {
                     owner.instance = Some(webview.instance());
+                    // The native right-click can beat the next did-focus poll. The GPUI
+                    // handle then predates the click and must not be saved for dismissal.
+                    #[cfg(target_os = "windows")]
+                    normalize_webview_menu_focus(webview.has_keyboard(), window, cx);
                     webview.send("set-context-menu-visible", json!({ "visible": true }));
                     // Before the menu takes the keyboard, which clears the selection on WebKit.
                     // shortcut: WebKit selected the word under the right click by now, so the menu's Paste replaces it.
@@ -793,6 +804,10 @@ impl Workbench {
                 }
                 self.show_context_menu_actions(actions, &context, anchor, vec![Value::Object(arg)], window, cx);
                 if let Some(menu) = &mut self.context_menu {
+                    #[cfg(target_os = "windows")]
+                    {
+                        menu.webview_to_return = Some(owner.clone());
+                    }
                     menu.webview_panel = Some(owner);
                 }
             }
@@ -1059,7 +1074,7 @@ impl Workbench {
         let webview = if let Some(target) = self.webview_panels.context_menu_panel.as_ref()
             && matches!(command, "cut" | "copy" | "paste")
         {
-            let unavailable = || Some(Outcome::Ready(Err(crate::commands::missing_webview_error())));
+            let unavailable = || Some(Outcome::Ready(Err(crate::commands::missing_webview_error(command))));
             let (WebviewCommandTarget::Page(owner) | WebviewCommandTarget::DeferredPage(owner) | WebviewCommandTarget::Batch(owner)) = target else { return unavailable() };
             let panels = &self.webview_panels.panels;
             let Some(index) = panels.iter().position(|panel| panel.handle == owner.handle) else { return unavailable() };
@@ -1505,7 +1520,26 @@ mod tests {
                 (titles, menu.args.clone())
             })
         };
+        #[cfg(target_os = "windows")]
+        workbench.update_in(cx, |workbench, window, cx| {
+            window.focus(&workbench.editor_focus, cx);
+            normalize_webview_menu_focus(true, window, cx);
+        });
         assert_eq!(right_click(json!({}), cx).0, ["Cut", "Copy", "Paste"]);
+        #[cfg(target_os = "windows")]
+        workbench.update_in(cx, |workbench, window, cx| {
+            let menu = workbench.context_menu.as_ref().unwrap();
+            assert!(menu.focus_to_return.is_none());
+            let actions = menu.levels[0].actions.clone();
+            let context = workbench.key_context(window);
+            workbench.show_context_menu_actions(actions, &context, Bounds::default(), vec![], window, cx);
+            let replacement = workbench.context_menu.as_ref().unwrap();
+            assert!(replacement.focus_to_return.is_none());
+            assert!(replacement.webview_panel.is_none());
+            assert_eq!(replacement.webview_to_return.as_ref().unwrap().handle, "h1");
+            workbench.hide_context_menu(window, cx);
+            assert!(window.focused(cx).is_none());
+        });
         let (titles, args) = right_click(json!({ "portItem": true, "preventDefaultContextMenuItems": true }), cx);
         assert_eq!(titles, ["Port Item"]);
         assert_eq!(args, [json!({ "portItem": true, "preventDefaultContextMenuItems": true, "webview": "preview" })]);

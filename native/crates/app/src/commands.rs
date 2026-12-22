@@ -19,6 +19,8 @@ pub(crate) enum WebviewCommandTarget {
     /// Extension activation outlived the menu. Dismissal may have left no keyboard owner.
     DeferredPage(WebviewMenuOwner),
     Batch(WebviewMenuOwner),
+    /// Untagged extension-host batches still need to classify their own children.
+    ForwardedBatch,
     Unavailable,
 }
 
@@ -29,17 +31,29 @@ impl WebviewCommandTarget {
             Self::DeferredPage(_) => active_window && !competing_focus,
             // Linux releases the page keyboard for the menu without restoring it on dismissal.
             Self::Batch(_) => active_window && !competing_focus && (page_focused || cfg!(target_os = "linux")),
-            Self::Unavailable => false,
+            Self::ForwardedBatch | Self::Unavailable => false,
         }
     }
 }
 
-fn clipboard_command(id: &str) -> bool {
-    matches!(id, "editor.action.clipboardCutAction" | "editor.action.clipboardCopyAction" | "editor.action.clipboardPasteAction")
+fn clipboard_command(id: &str) -> Option<&'static str> {
+    match id {
+        "editor.action.clipboardCutAction" => Some("cut"),
+        "editor.action.clipboardCopyAction" => Some("copy"),
+        "editor.action.clipboardPasteAction" => Some("paste"),
+        _ => None,
+    }
 }
 
-pub(crate) fn missing_webview_error() -> Value {
-    let mut error = error_value("Webview clipboard target is unavailable or lost focus");
+pub(crate) fn missing_webview_error(command: &str) -> Value {
+    let label = match command {
+        "cut" => crate::nls::localize_key(Some("vs/workbench/contrib/webview/browser/webview.contribution#cut"), "Cut"),
+        "copy" => crate::nls::localize_key(Some("vs/workbench/contrib/webview/browser/webview.contribution#copy"), "Copy"),
+        "paste" => crate::nls::localize_key(Some("vs/workbench/contrib/webview/browser/webview.contribution#paste"), "Paste"),
+        _ => command.into(),
+    };
+    let message = crate::nls::localize_args("vs/platform/quickinput/browser/commandsQuickAccess#canNotRun", "Command '{0}' resulted in an error", &[&label]);
+    let mut error = error_value(&message);
     error["code"] = json!("NoWebviewMenuTarget");
     error
 }
@@ -159,12 +173,21 @@ impl Workbench {
     }
 
     /// JSON can identify a webview command but cannot establish which live page sent it.
-    /// Keep that distinction through nested batches, skipping only unsafe clipboard actions.
+    /// Keep that distinction through nested batches without classifying native commands.
     pub(crate) fn execute_forwarded_command(&mut self, id: &str, args: Vec<Value>, target: Option<WebviewCommandTarget>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        let target = target.or_else(|| args.first()?.get("webview").map(|_| WebviewCommandTarget::Unavailable));
+        let target = match target {
+            None | Some(WebviewCommandTarget::ForwardedBatch) => {
+                if args.first().is_some_and(|arg| arg.get("webview").is_some()) {
+                    Some(WebviewCommandTarget::Unavailable)
+                } else {
+                    (id == "runCommands").then_some(WebviewCommandTarget::ForwardedBatch)
+                }
+            }
+            owner => owner,
+        };
         if matches!(target, Some(WebviewCommandTarget::Unavailable))
-            && clipboard_command(id) {
-            return Outcome::Ready(Err(missing_webview_error()));
+            && let Some(command) = clipboard_command(id) {
+            return Outcome::Ready(Err(missing_webview_error(command)));
         }
         self.execute_command_for_target(id, args, target, window, cx)
     }
@@ -254,19 +277,21 @@ impl Workbench {
                 other => other,
             });
             cx.spawn_in(window, async move |workbench, cx| {
-                let mut completion = Ok(Value::Null);
                 for (id, args) in commands {
-                    let Ok(outcome) = workbench.update_in(cx, |workbench, window, cx| workbench.execute_forwarded_command(&id, args, owner.clone(), window, cx)) else { return };
+                    let Ok(outcome) = workbench.update_in(cx, |workbench, window, cx| match &owner {
+                        None => workbench.execute_command(&id, args, window, cx),
+                        Some(_) => workbench.execute_forwarded_command(&id, args, owner.clone(), window, cx),
+                    }) else { return };
                     let result = match outcome {
                         Outcome::Ready(result) => result,
                         Outcome::Pending(pending) => pending.await.unwrap_or(Ok(Value::Null)),
                     };
                     if let Err(error) = result {
-                        // A missing menu target skips only this edit. Propagate that failure
-                        // through nested batches after the independent commands have run.
-                        if (id == "runCommands" || clipboard_command(&id)) && error == missing_webview_error() {
-                            completion = Err(error);
-                            continue;
+                        // A later step may consume the previous clipboard contents. Stop
+                        // every enclosing batch and report the failure once at the caller.
+                        if (id == "runCommands" || clipboard_command(&id).is_some()) && error["code"] == "NoWebviewMenuTarget" {
+                            let _ = sender.send(Err(error));
+                            return;
                         }
                         let _ = workbench.update(cx, |workbench, cx| {
                             workbench.notify_error(error["message"].as_str().unwrap_or_default());
@@ -275,7 +300,7 @@ impl Workbench {
                         break;
                     }
                 }
-                let _ = sender.send(completion);
+                let _ = sender.send(Ok(Value::Null));
             })
             .detach();
             Outcome::Pending(receiver)

@@ -154,7 +154,7 @@ fn an_argument_that_fails_its_constraint_fails_the_command(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn forwarded_webview_batches_keep_independent_commands_in_order(cx: &mut TestAppContext) {
+fn refused_copy_stops_nested_and_outer_clipboard_consumers(cx: &mut TestAppContext) {
     let (workbench, cx, _host) = workbench_with_host(cx);
     let calls = Rc::new(RefCell::new(Vec::new()));
     let outcome = workbench.update_in(cx, |workbench, window, cx| {
@@ -169,13 +169,36 @@ fn forwarded_webview_batches_keep_independent_commands_in_order(cx: &mut TestApp
             });
         }
         let nested = json!({ "command": "runCommands", "args": { "commands": [copy, "middle", paste] } });
-        let batch = json!({ "webview": "preview", "commands": ["first", cut, nested, "last"] });
+        let batch = json!({ "webview": "preview", "commands": ["first", nested, "last"] });
         workbench.execute_forwarded_command("runCommands", vec![batch], None, window, cx)
     });
     cx.run_until_parked();
     let Outcome::Pending(mut reply) = outcome else { panic!("expected batch") };
-    assert_eq!(reply.try_recv().unwrap(), Some(Err(super::missing_webview_error())));
-    assert_eq!(*calls.borrow(), ["first", "middle", "last"]);
+    assert_eq!(reply.try_recv().unwrap(), Some(Err(super::missing_webview_error("copy"))));
+    assert_eq!(*calls.borrow(), ["first"]);
+}
+
+#[gpui::test]
+fn only_forwarded_batches_classify_tagged_children(cx: &mut TestAppContext) {
+    let (workbench, cx, _host) = workbench_with_host(cx);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let recorded = calls.clone();
+    let forwarded = workbench.update_in(cx, |workbench, window, cx| {
+        let copy = "editor.action.clipboardCopyAction";
+        workbench.commands.register(copy, move |_, args, _, _| {
+            recorded.borrow_mut().push(args[0]["webview"].clone());
+            Outcome::done()
+        });
+        let batch = |tag: &str| vec![json!({ "commands": [{ "command": "runCommands", "args": {
+            "commands": [{ "command": copy, "args": { "webview": tag } }]
+        }}] })];
+        drop(workbench.execute_command("runCommands", batch("native"), window, cx));
+        workbench.execute_forwarded_command("runCommands", batch("forwarded"), None, window, cx)
+    });
+    cx.run_until_parked();
+    let Outcome::Pending(mut reply) = forwarded else { panic!("expected batch") };
+    assert_eq!(reply.try_recv().unwrap(), Some(Err(super::missing_webview_error("copy"))));
+    assert_eq!(*calls.borrow(), [json!("native")]);
 }
 
 #[gpui::test]
@@ -200,6 +223,17 @@ fn delegated_clipboard_actions_never_substitute_the_current_selection(cx: &mut T
     });
     cx.run_until_parked();
     assert_eq!(*calls.borrow(), [false, true, true]);
+}
+
+#[test]
+fn missing_webview_warning_uses_the_language_pack_and_keeps_its_code() {
+    let _pack = crate::nls::test_pack::set(json!({
+        "vs/workbench/contrib/webview/browser/webview.contribution": { "copy": "Copier" },
+        "vs/platform/quickinput/browser/commandsQuickAccess": { "canNotRun": "Échec de {0}" }
+    }));
+    let error = super::missing_webview_error("copy");
+    assert_eq!(error["message"], "Échec de Copier");
+    assert_eq!(error["code"], "NoWebviewMenuTarget");
 }
 
 #[test]
@@ -249,6 +283,32 @@ fn nested_clipboard_children_require_focus_after_an_earlier_command_waits(cx: &m
     assert_eq!(*calls.borrow(), [true, true]);
 }
 
+#[cfg(target_os = "windows")]
+#[gpui::test]
+fn native_right_click_before_focus_poll_allows_delayed_copy(cx: &mut TestAppContext) {
+    let (workbench, cx, host) = workbench_with_host(cx);
+    let id = "editor.action.clipboardCopyAction";
+    let outcome = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.host.activation_events.insert(format!("onCommand:{id}"));
+        workbench.commands.register(id, |workbench, _, window, cx| {
+            let target = workbench.webview_panels.context_menu_panel.as_ref().unwrap();
+            assert!(matches!(target, super::WebviewCommandTarget::DeferredPage(_)));
+            assert!(target.permits_clipboard(true, true, window.focused(cx).is_some()));
+            assert!(!workbench.editor_focus.is_focused(window));
+            Outcome::done()
+        });
+        window.focus(&workbench.editor_focus, cx);
+        crate::workbench::webview_panels::normalize_webview_menu_focus(true, window, cx);
+        workbench.execute_command_with_owner(id, vec![], Some(Default::default()), window, cx)
+    });
+    let Outcome::Pending(mut reply) = outcome else { panic!("expected activation") };
+    for (_, activation) in activations(&host) {
+        activation.send(Ok(Value::Null)).unwrap();
+    }
+    cx.run_until_parked();
+    assert_eq!(reply.try_recv().unwrap(), Some(Ok(Value::Null)));
+}
+
 #[gpui::test]
 fn deferred_cut_refuses_a_lost_page_without_falling_back_to_the_editor(cx: &mut TestAppContext) {
     let (workbench, cx, host) = workbench_with_host(cx);
@@ -265,7 +325,7 @@ fn deferred_cut_refuses_a_lost_page_without_falling_back_to_the_editor(cx: &mut 
         activation.send(Ok(Value::Null)).unwrap();
     }
     cx.run_until_parked();
-    assert_eq!(reply.try_recv().unwrap(), Some(Err(super::missing_webview_error())));
+    assert_eq!(reply.try_recv().unwrap(), Some(Err(super::missing_webview_error("cut"))));
     workbench.update_in(cx, |workbench, window, _| assert!(workbench.editor_focus.is_focused(window)));
 }
 

@@ -109,6 +109,9 @@ pub struct ContextMenu {
     pub(super) focus: FocusHandle,
     /// None when nothing had focus, as a title bar right-click in a window without editors.
     pub(super) focus_to_return: Option<FocusHandle>,
+    /// Keyboard destination only. A replacement menu must not inherit command ownership.
+    #[cfg(target_os = "windows")]
+    pub(super) webview_to_return: Option<super::webview_panels::WebviewMenuOwner>,
     /// Counts the menus shown; a new count restarts the open animation.
     pub(super) shown: usize,
     _enable_mouse_up: Task<()>,
@@ -159,7 +162,10 @@ impl Workbench {
         let width = menu_width(&actions, &keybindings, window);
         let viewport = window.viewport_size();
         let origin = layout2d(Size { width: f32::from(viewport.width), height: f32::from(viewport.height) }, Size { width, height: menu_height(&actions) }, anchor_rect(anchor), LayoutAnchorPosition::Before, horizontal);
-        let focus_to_return = window.focused(cx);
+        let replaced = self.context_menu.as_ref().filter(|menu| menu.focus.contains_focused(window, cx));
+        let focus_to_return = replaced.map_or_else(|| window.focused(cx), |menu| menu.focus_to_return.clone());
+        #[cfg(target_os = "windows")]
+        let webview_to_return = replaced.and_then(|menu| menu.webview_to_return.clone());
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         // From a mouse down, GPUI's tracked focus handles under the pointer would take the focus back from the menu
@@ -187,6 +193,8 @@ impl Workbench {
             #[cfg(target_os = "windows")]
             cutouts: Default::default(),
             webview_panel: None,
+            #[cfg(target_os = "windows")]
+            webview_to_return,
             levels: vec![MenuLevel { actions, origin, width, focused: None, parent: None }],
             keybindings,
             submenu_timer: None,
@@ -374,7 +382,7 @@ impl Workbench {
                 None => {
                     window.blur(cx);
                     #[cfg(target_os = "windows")]
-                    if window.is_window_active() && let Some(owner) = &menu.webview_panel {
+                    if window.is_window_active() && let Some(owner) = &menu.webview_to_return {
                         self.restore_webview_menu_focus(owner, window);
                     }
                 }

@@ -153,6 +153,38 @@ fn an_argument_that_fails_its_constraint_fails_the_command(cx: &mut TestAppConte
     assert_eq!(run("workbench.extensions.installExtension", vec![json!(1)], cx), Err(rejected));
 }
 
+#[gpui::test]
+fn deferred_clipboard_command_keeps_its_menu_owner_after_focus_changes(cx: &mut TestAppContext) {
+    let (workbench, cx, host) = workbench_with_host(cx);
+    let id = "editor.action.clipboardCutAction";
+    let args = vec![json!({ "webview": "preview" })];
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let recorded = calls.clone();
+    let pending = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.host.activation_events.insert(format!("onCommand:{id}"));
+        workbench.commands.register(id, move |workbench, _, window, _| {
+            recorded.borrow_mut().push((workbench.editor_focus.is_focused(window), workbench.webview_panels.context_menu_panel.is_some()));
+            Outcome::done()
+        });
+        window.blur(cx);
+        let outcome = workbench.execute_command_with_owner(id, args.clone(), Some(Default::default()), window, cx);
+        assert!(workbench.webview_panels.context_menu_panel.is_none());
+        window.focus(&workbench.editor_focus, cx);
+        outcome
+    });
+    assert!(matches!(pending, Outcome::Pending(_)));
+    assert!(calls.borrow().is_empty());
+    for (_, reply) in activations(&host) {
+        reply.send(Ok(Value::Null)).unwrap();
+    }
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| {
+        assert!(workbench.webview_panels.context_menu_panel.is_none());
+        drop(workbench.execute_command(id, args, window, cx));
+    });
+    assert_eq!(*calls.borrow(), [(true, true), (true, false)]);
+}
+
 // commandService.test.ts 'activateOnCommand' and 'fwd activation error'.
 #[gpui::test]
 fn execute_command_activates_on_command_and_forwards_its_error(cx: &mut TestAppContext) {

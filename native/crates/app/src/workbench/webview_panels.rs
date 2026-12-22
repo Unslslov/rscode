@@ -47,11 +47,12 @@ pub struct WebviewPanels {
     /// The view states the host heard last.
     view_states: Value,
     /// Only set while dispatching an item from a webview menu.
-    pub(super) context_menu_panel: Option<WebviewMenuOwner>,
+    pub(crate) context_menu_panel: Option<WebviewMenuOwner>,
 }
 
 #[derive(Clone)]
-pub(super) struct WebviewMenuOwner {
+#[cfg_attr(test, derive(Default))]
+pub(crate) struct WebviewMenuOwner {
     handle: String,
     instance: Option<webview::WebviewInstance>,
 }
@@ -350,6 +351,8 @@ impl Workbench {
                         if let Some(view) = view {
                             let menus = cutouts.as_ref().map(|bounds| bounds.borrow());
                             view.clip_menus(window, menus.as_deref().map_or(&[][..], |menu| menu.for_window(window.window_handle().window_id())));
+                            drop(menus);
+                            view.restore_pending_focus(window, cx);
                             if view.retry_menu_clip() {
                                 super::part_view::redraw_after_frame(window, cx);
                             }
@@ -778,6 +781,10 @@ impl Workbench {
         #[cfg(target_os = "windows")]
         if self.context_menu.is_none() && let Some(webview) = self.webview_panel_mut(handle).and_then(|panel| panel.webview.as_ref())
             && !webview.view().clear_menu_for_focus(window) {
+            if webview.view().belongs_to(window) {
+                window.blur(cx);
+                cx.notify();
+            }
             return;
         }
         // An element's view takes the keyboard with its own focus handle; another takes it from a blurred GPUI.

@@ -495,17 +495,15 @@ impl Workbench {
         self.hide_context_menu(window, cx);
         self.extensions_viewlet.menu_store = menu_store;
         self.appearance_editor.menu_terminal = menu_terminal;
-        let previous_owner = std::mem::replace(&mut self.webview_panels.context_menu_panel, webview_owner);
         let outcome = match item_run {
             Some(run) => {
                 run(self, window, cx);
                 None
             }
-            None => Some(self.execute_command(&id, args, window, cx)),
+            None => Some(self.execute_command_with_owner(&id, args, webview_owner, window, cx)),
         };
         self.extensions_viewlet.menu_store = None;
         self.appearance_editor.menu_terminal = None;
-        self.webview_panels.context_menu_panel = previous_owner;
         if let Some(outcome) = outcome {
             super::keyboard::report_failure(outcome, cx);
         }

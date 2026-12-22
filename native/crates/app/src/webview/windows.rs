@@ -136,11 +136,34 @@ impl Host {
         if self.menu_clip.blocked.get() {
             self.clip_menus(window, &[]);
         }
-        !self.menu_clip.blocked.get()
+        let blocked = self.menu_clip.blocked.get();
+        self.menu_clip.pending_focus.set(blocked);
+        !blocked
+    }
+
+    pub(crate) fn restore_pending_focus(&self, window: &Window, cx: &gpui::App) {
+        if !self.menu_clip.pending_focus.get() {
+            return;
+        }
+        // Another editor or native child may have taken focus during the retries.
+        // SAFETY: GetFocus queries the calling thread only.
+        let current = unsafe { GetFocus() };
+        let eligible = !self.closed.get() && self.placed.get() && window.is_window_active()
+            && window.focused(cx).is_none() && self.belongs_to(window) && current == gpui_hwnd(window);
+        if self.menu_clip.take_pending_focus(eligible) {
+            self.move_focus();
+        }
     }
 
     pub(crate) fn retry_menu_clip(&self) -> bool {
         self.menu_clip.retry_next_frame()
+    }
+
+    fn move_focus(&self) {
+        if let Some(controller) = &*self.controller.borrow() {
+            // SAFETY: a live controller on its thread.
+            let _ = unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+        }
     }
 
     fn set_visible(&self, visible: bool) {
@@ -201,14 +224,12 @@ impl Native {
         if self.has_keyboard() {
             return;
         }
-        if let Some(controller) = &*self.host.controller.borrow() {
-            // SAFETY: a live controller on its thread.
-            let _ = unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
-        }
+        self.host.move_focus();
     }
 
     /// Gives the keyboard back to GPUI's window.
     pub(super) fn release_keyboard(&self) {
+        self.host.menu_clip.pending_focus.set(false);
         if self.has_keyboard() {
             // SAFETY: GPUI's window, alive while its webviews are.
             let _ = unsafe { SetFocus(Some(self.parent)) };
@@ -526,16 +547,28 @@ struct MenuClip {
     hidden: Cell<bool>,
     failures: Cell<u8>,
     failed_clear: Cell<bool>,
+    /// Owned by this native host only. A replacement starts without a focus request.
+    pending_focus: Cell<bool>,
     region: RefCell<Option<(RECT, Vec<RECT>)>>,
 }
 
 impl MenuClip {
+    fn take_pending_focus(&self, eligible: bool) -> bool {
+        if !eligible {
+            self.pending_focus.set(false);
+        }
+        !self.blocked.get() && self.pending_focus.replace(false)
+    }
+
     // Limit automatic redraws if Windows keeps refusing the region. Normal paints still retry.
     fn retry_next_frame(&self) -> bool {
         matches!(self.failures.get(), 1..=3)
     }
 
     fn update(&self, open: bool, frame: RECT, holes: impl Iterator<Item = RECT>, enable: impl FnOnce(bool), apply: impl FnOnce(&[RECT]) -> bool) {
+        if open {
+            self.pending_focus.set(false);
+        }
         let next = open.then(|| (frame, holes.collect::<Vec<_>>())).filter(|(_, holes)| !holes.is_empty());
         let changed = *self.region.borrow() != next;
         let failed = changed && !apply(next.as_ref().map_or(&[], |(_, holes)| holes.as_slice()));
@@ -561,6 +594,24 @@ fn a_menu_outside_the_host_window_cannot_block_input_or_cut_a_hole() {
     let clip = MenuClip::default();
     let frame = RECT { right: 100, bottom: 200, ..RECT::default() };
     clip.update(false, frame, [frame].into_iter(), |_| panic!("unexpected input change"), |_| panic!("unexpected region change"));
+}
+
+#[test]
+fn a_recovered_host_returns_focus_once_unless_focus_moved() {
+    for eligible in [true, false] {
+        let clip = MenuClip::default();
+        let frame = RECT { right: 100, bottom: 200, ..RECT::default() };
+        clip.update(true, frame, [frame].into_iter(), |_| {}, |_| true);
+        for _ in 0..2 {
+            clip.update(false, frame, std::iter::empty(), |_| {}, |_| false);
+        }
+        clip.pending_focus.set(clip.blocked.get());
+        assert!(!clip.take_pending_focus(eligible));
+        clip.update(false, frame, std::iter::empty(), |enabled| assert!(enabled), |_| true);
+        assert!(!MenuClip::default().take_pending_focus(true));
+        assert_eq!(clip.take_pending_focus(true), eligible);
+        assert!(!clip.take_pending_focus(true));
+    }
 }
 
 #[test]

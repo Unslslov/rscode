@@ -11,6 +11,7 @@ use gpui::{Context, Window};
 use serde_json::{Value, json};
 
 use crate::workbench::Workbench;
+use crate::workbench::webview_panels::WebviewMenuOwner;
 
 /// What a command returns: a value now, or one an extension host sends later. Errors are `SerializedError`s.
 pub enum Outcome {
@@ -123,6 +124,11 @@ impl Workbench {
     /// `CommandService.executeCommand`: runs the command at once when `onCommand:<id>` is done or the host is not up yet,
     /// else waits for that activation first, registered or not, as an extension may override the command (issue #71471).
     pub fn execute_command(&mut self, id: &str, args: Vec<Value>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        self.execute_command_with_owner(id, args, None, window, cx)
+    }
+
+    /// Keep the menu target on this invocation across onCommand activation.
+    pub(crate) fn execute_command_with_owner(&mut self, id: &str, args: Vec<Value>, owner: Option<WebviewMenuOwner>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         self.welcome_command_executed(id);
         self.record_terminal_command(id);
         let side = self.leave_side_group_for(id);
@@ -132,7 +138,7 @@ impl Workbench {
         // there would run a key's command after the keys typed behind it.
         let run_now = !self.host.activation_events.contains(&event) || activation.clone().now_or_never().is_some() || !self.host.installed_extensions_registered;
         if let Some(handler) = self.commands.get(id).filter(|_| run_now) {
-            let outcome = self.run_handler(id, &handler, args, window, cx);
+            let outcome = self.run_handler(id, &handler, args, owner, window, cx);
             if let Some(side) = side {
                 self.return_to_side_group(side);
             }
@@ -149,7 +155,7 @@ impl Workbench {
             }
             let outcome = workbench.update_in(cx, |workbench, window, cx| match workbench.commands.get(&id) {
                 _ if !workbench.is_current_host(start) => Outcome::error("Canceled"),
-                Some(handler) => workbench.run_handler(&id, &handler, args, window, cx),
+                Some(handler) => workbench.run_handler(&id, &handler, args, owner, window, cx),
                 None => Outcome::error(format!("command '{id}' not found")),
             });
             let result = match outcome {
@@ -164,10 +170,12 @@ impl Workbench {
     }
 
     /// Runs a command's handler; the multi-cursor commands then announce the cursors they added.
-    fn run_handler(&mut self, id: &str, handler: &Handler, args: Vec<Value>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+    fn run_handler(&mut self, id: &str, handler: &Handler, args: Vec<Value>, owner: Option<WebviewMenuOwner>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let announced = crate::editor::ANNOUNCES_CURSOR_CHANGE.contains(&id);
         let before = self.editors.active().filter(|_| announced).map(|editor| editor.selections.clone());
+        let previous = std::mem::replace(&mut self.webview_panels.context_menu_panel, owner);
         let outcome = handler(self, args, window, cx);
+        self.webview_panels.context_menu_panel = previous;
         if let Some(before) = before
             && let Some(message) = self.editors.active().and_then(|editor| editor.cursor_change_announcement(&before))
         {

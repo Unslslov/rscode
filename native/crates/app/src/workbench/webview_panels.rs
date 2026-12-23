@@ -35,6 +35,12 @@ pub(super) const WEBVIEW_INPUT: &str = "workbench.editors.webviewInput";
 const VIEW_TYPE_PREFIX: &str = "mainThreadWebview-";
 
 #[cfg(any(test, target_os = "windows"))]
+fn clipboard_still_current(sequence: Option<u32>, current: impl FnOnce() -> u32) -> bool {
+    // Zero means the sequence could not be read. Fail closed for a delayed paste.
+    sequence.is_none_or(|before| before != 0 && before == current())
+}
+
+#[cfg(any(test, target_os = "windows"))]
 fn preserve_native_focus(unchanged_focus: bool, menu_open: bool, native_focused: bool) -> bool {
     unchanged_focus && !menu_open && native_focused
 }
@@ -1072,15 +1078,25 @@ impl Workbench {
     pub(super) fn run_in_webview(&mut self, command: &str, args: &[Value], window: &mut Window, cx: &mut Context<Self>) -> Option<Outcome> {
         let target = self.webview_panels.context_menu_panel.clone();
         let clipboard = matches!(command, "cut" | "copy" | "paste");
-        // An earlier batch step can focus the editor or a text input such as Find.
-        // Follow that focus only for untagged children before native recovery starts.
+        // Untagged children follow the keyboard owner at dispatch. A native click
+        // can precede did-focus, leaving the previous GPUI input handle in place.
         if clipboard && matches!(&target, Some(WebviewCommandTarget::Batch(_)))
             && !args.first().is_some_and(|arg| arg.get("webview").is_some())
             && self.context_menu.is_none() && window.is_window_active()
-            && ((self.editor_focus.is_focused(window) && self.editors.active().is_some())
-                || self.focused_input(window).and_then(|id| self.input_box(id)).is_some())
         {
-            return None;
+            let input = (self.editor_focus.is_focused(window) && self.editors.active().is_some())
+                || self.focused_input(window).and_then(|id| self.input_box(id)).is_some();
+            if (!input || cfg!(target_os = "windows")) && let Some(page) = self.keyboard_webview() {
+                #[cfg(target_os = "windows")]
+                if !page.view().belongs_to(window) || page.view().menu_blocks_input() {
+                    return Some(Outcome::Ready(Err(crate::commands::missing_webview_error(command))));
+                }
+                page.edit_command(command);
+                return Some(Outcome::done());
+            }
+            if input {
+                return None;
+            }
         }
         #[cfg(target_os = "windows")]
         if clipboard && let Some(owner) = target.as_ref().and_then(WebviewCommandTarget::menu_owner)
@@ -1094,21 +1110,20 @@ impl Workbench {
             let (sender, receiver) = futures::channel::oneshot::channel();
             let command = command.to_owned();
             // A permanent region failure must not block the caller indefinitely.
-            let host = Rc::downgrade(&page.view());
+            let sequence = (command == "paste").then(webview::clipboard_sequence);
             let timeout = cx.background_executor().timer(std::time::Duration::from_secs(5));
             cx.spawn_in(window, async move |workbench, cx| {
                 use futures::future::{Either, select};
                 let result = match select(focus, Box::pin(timeout)).await {
                     Either::Left((Ok(()), _)) => workbench.update_in(cx, |workbench, window, cx| {
+                        if !clipboard_still_current(sequence, webview::clipboard_sequence) {
+                            return None;
+                        }
                         workbench.edit_webview_for_target(&command, &[], Some(&recovered_target), window, cx)
                     }).ok().flatten(),
-                    Either::Left((Err(_), _)) => None,
-                    Either::Right((_, waiter)) => {
-                        if let Some(host) = host.upgrade() {
-                            host.expire_menu_focus(waiter);
-                        }
-                        None
-                    }
+                    // Dropping this receiver expires only this edit. The host still
+                    // owes the window a focus return and may have other waiters.
+                    Either::Left((Err(_), _)) | Either::Right(_) => None,
                 };
                 let result = match result {
                     Some(Outcome::Ready(result)) => result,
@@ -1159,12 +1174,28 @@ impl Workbench {
             if args.first().is_some_and(|arg| arg.get("webview").is_some()) {
                 return None;
             }
-            let panels = self.webview_panels.panels.iter_mut().filter_map(|panel| panel.webview.as_mut());
-            let insets = self.webview_panels.insets.iter_mut().filter_map(|inset| inset.webview.as_mut());
-            panels.chain(insets).chain(self.notebook_views.webviews_mut()).find(|webview| webview.has_keyboard())
+            self.keyboard_webview()
         };
         webview?.edit_command(command);
         Some(Outcome::done())
+    }
+
+    // Complete a deliberate GPUI handoff before the next batch child, without
+    // waiting for paint. Any later native click then wins over the stale GPUI handle.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn release_webview_for_batch_input(&mut self, window: &Window) {
+        if (self.editor_focus.is_focused(window) || self.focused_input(window).is_some())
+            && let Some(page) = self.keyboard_webview()
+            && page.view().belongs_to(window)
+        {
+            page.release_keyboard();
+        }
+    }
+
+    fn keyboard_webview(&mut self) -> Option<&mut Webview> {
+        let panels = self.webview_panels.panels.iter_mut().filter_map(|panel| panel.webview.as_mut());
+        let insets = self.webview_panels.insets.iter_mut().filter_map(|inset| inset.webview.as_mut());
+        panels.chain(insets).chain(self.notebook_views.webviews_mut()).find(|webview| webview.has_keyboard())
     }
 
     /// The menu borrowed the keyboard from a WebView2 child. Re-enable it before MoveFocus, without
@@ -1379,6 +1410,15 @@ pub(super) fn over_webviews(overlay: impl IntoElement) -> gpui::AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_paste_requires_the_original_clipboard_sequence() {
+        assert!(clipboard_still_current(Some(13), || 13));
+        assert!(!clipboard_still_current(Some(13), || 14));
+        assert!(!clipboard_still_current(Some(0), || 0));
+        assert!(!clipboard_still_current(Some(13), || 0));
+        assert!(clipboard_still_current(None, || panic!("cut and copy do not read the clipboard")));
+    }
 
     #[test]
     fn render_preserves_a_native_click_until_the_focus_poll() {

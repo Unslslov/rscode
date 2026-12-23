@@ -48,6 +48,11 @@ pub fn supported() -> bool {
     SUPPORTED.with(|supported| *supported.get_or_init(|| std::thread::current().name() == Some("main") && runtime_installed()))
 }
 
+pub(crate) fn clipboard_sequence() -> u32 {
+    // SAFETY: this parameterless query reads only the current clipboard sequence number.
+    unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
 fn runtime_installed() -> bool {
     let mut version = PWSTR::null();
     // SAFETY: the loader writes a CoTaskMem string or nothing; `take_pwstr` frees it.
@@ -163,10 +168,6 @@ impl Host {
             return None;
         }
         self.menu_clip.wait_for_focus()
-    }
-
-    pub(crate) fn expire_menu_focus(&self, waiter: futures::channel::oneshot::Receiver<()>) {
-        self.menu_clip.expire_focus(waiter);
     }
 
     pub(crate) fn restore_pending_focus(&self, window: &Window, cx: &gpui::App) {
@@ -602,14 +603,6 @@ impl MenuClip {
         Some(receiver)
     }
 
-    fn expire_focus(&self, mut waiter: futures::channel::oneshot::Receiver<()>) {
-        // Replacing a request drops its senders. A late timer must never cancel
-        // a newer request for the same host.
-        if matches!(waiter.try_recv(), Ok(None)) {
-            self.cancel_focus();
-        }
-    }
-
     fn cancel_focus(&self) {
         self.pending_focus.set(None);
         self.focus_waiters.borrow_mut().clear();
@@ -717,30 +710,21 @@ fn clipboard_waits_for_menu_recovery_and_cancels_on_replacement() {
 }
 
 #[test]
-fn timed_out_clipboard_request_cannot_restore_focus_on_a_later_paint() {
+fn clipboard_timeout_does_not_cancel_focus_or_a_later_waiter() {
     let clip = MenuClip::default();
     let frame = RECT { right: 100, bottom: 200, ..RECT::default() };
     clip.update(true, frame, [frame].into_iter(), |_| {}, |_| true);
     clip.update(false, frame, std::iter::empty(), |_| {}, |_| false);
     clip.pending_focus.set(Some(HWND::default()));
     let expired = clip.wait_for_focus().unwrap();
-    clip.expire_focus(expired);
+    let mut later = clip.wait_for_focus().unwrap();
+    drop(expired);
     clip.update(false, frame, std::iter::empty(), |_| {}, |_| true);
-    assert!(!clip.blocked.get());
-    clip.restore_focus(true, || panic!("timed-out request moved focus"));
-}
-
-#[test]
-fn a_timeout_from_an_old_menu_leaves_the_new_focus_request_intact() {
-    let clip = MenuClip::default();
-    clip.pending_focus.set(Some(HWND::default()));
-    let old = clip.wait_for_focus().unwrap();
-    clip.cancel_focus();
-    clip.pending_focus.set(Some(HWND::default()));
-    let mut current = clip.wait_for_focus().unwrap();
-    clip.expire_focus(old);
-    clip.restore_focus(true, || {});
-    assert_eq!(current.try_recv().unwrap(), Some(()));
+    let restored = Cell::new(false);
+    clip.restore_focus(true, || restored.set(true));
+    assert!(restored.get());
+    assert_eq!(later.try_recv().unwrap(), Some(()));
+    clip.restore_focus(true, || panic!("duplicate focus return"));
 }
 
 #[test]

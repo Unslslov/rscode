@@ -252,9 +252,15 @@ impl Workbench {
     fn run_handler(&mut self, id: &str, handler: &Handler, args: Vec<Value>, owner: Option<WebviewCommandTarget>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let announced = crate::editor::ANNOUNCES_CURSOR_CHANGE.contains(&id);
         let before = self.editors.active().filter(|_| announced).map(|editor| editor.selections.clone());
+        #[cfg(target_os = "windows")]
+        let batch_focus = matches!(&owner, Some(WebviewCommandTarget::Batch(_))).then(|| window.focused(cx));
         let previous = std::mem::replace(&mut self.webview_panels.context_menu_panel, owner);
         let outcome = handler(self, args, window, cx);
         self.webview_panels.context_menu_panel = previous;
+        #[cfg(target_os = "windows")]
+        if let Some(before) = batch_focus && before != window.focused(cx) {
+            self.release_webview_for_batch_input(window);
+        }
         if let Some(before) = before
             && let Some(message) = self.editors.active().and_then(|editor| editor.cursor_change_announcement(&before))
         {

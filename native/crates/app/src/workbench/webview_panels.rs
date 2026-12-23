@@ -1083,15 +1083,21 @@ impl Workbench {
             let (sender, receiver) = futures::channel::oneshot::channel();
             let command = command.to_owned();
             // A permanent region failure must not block the caller indefinitely.
+            let host = Rc::downgrade(&page.view());
             let timeout = cx.background_executor().timer(std::time::Duration::from_secs(5));
             cx.spawn_in(window, async move |workbench, cx| {
-                let recovered = futures::future::select(focus, Box::pin(timeout)).await;
-                let result = if matches!(recovered, futures::future::Either::Left((Ok(()), _))) {
-                    workbench.update_in(cx, |workbench, window, cx| {
+                use futures::future::{Either, select};
+                let result = match select(focus, Box::pin(timeout)).await {
+                    Either::Left((Ok(()), _)) => workbench.update_in(cx, |workbench, window, cx| {
                         workbench.edit_webview_for_target(&command, &[], target.as_ref(), window, cx)
-                    }).ok().flatten()
-                } else {
-                    None
+                    }).ok().flatten(),
+                    Either::Left((Err(_), _)) => None,
+                    Either::Right((_, waiter)) => {
+                        if let Some(host) = host.upgrade() {
+                            host.expire_menu_focus(waiter);
+                        }
+                        None
+                    }
                 };
                 let result = match result {
                     Some(Outcome::Ready(result)) => result,

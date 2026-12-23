@@ -168,7 +168,8 @@ fn refused_copy_stops_nested_and_outer_clipboard_consumers(cx: &mut TestAppConte
                 Outcome::done()
             });
         }
-        let nested = json!({ "command": "runCommands", "args": { "commands": [copy, "middle", paste] } });
+        let tagged_copy = json!({ "command": copy, "args": { "webview": "preview" } });
+        let nested = json!({ "command": "runCommands", "args": { "commands": [tagged_copy, "middle", paste] } });
         let batch = json!({ "webview": "preview", "commands": ["first", nested, "last"] });
         workbench.execute_forwarded_command("runCommands", vec![batch], None, window, cx)
     });
@@ -176,6 +177,30 @@ fn refused_copy_stops_nested_and_outer_clipboard_consumers(cx: &mut TestAppConte
     let Outcome::Pending(mut reply) = outcome else { panic!("expected batch") };
     assert_eq!(reply.try_recv().unwrap(), Some(Err(super::missing_webview_error("copy"))));
     assert_eq!(*calls.borrow(), ["first"]);
+}
+
+#[gpui::test]
+fn forwarded_envelope_tags_leave_untagged_clipboard_children_on_the_focused_target(cx: &mut TestAppContext) {
+    let (workbench, cx, _host) = workbench_with_host(cx);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let outcome = workbench.update_in(cx, |workbench, window, cx| {
+        let copy = "editor.action.clipboardCopyAction";
+        for id in [copy, "after"] {
+            let recorded = calls.clone();
+            workbench.commands.register(id, move |workbench, _, _, _| {
+                assert!(workbench.webview_panels.context_menu_panel.is_none());
+                recorded.borrow_mut().push(id);
+                Outcome::done()
+            });
+        }
+        let nested = json!({ "command": "runCommands", "args": { "webview": "inner", "commands": [copy] } });
+        let batch = json!({ "webview": "outer", "commands": [copy, nested, "after"] });
+        workbench.execute_forwarded_command("runCommands", vec![batch], None, window, cx)
+    });
+    cx.run_until_parked();
+    let Outcome::Pending(mut reply) = outcome else { panic!("expected batch") };
+    assert_eq!(reply.try_recv().unwrap(), Some(Ok(Value::Null)));
+    assert_eq!(*calls.borrow(), ["editor.action.clipboardCopyAction", "editor.action.clipboardCopyAction", "after"]);
 }
 
 #[gpui::test]
@@ -221,11 +246,15 @@ fn delegated_clipboard_actions_never_substitute_the_current_selection(cx: &mut T
         drop(workbench.execute_forwarded_command("runCommands", forwarded, None, window, cx));
         assert_eq!(*calls.borrow(), [true]);
         drop(workbench.execute_command(id, args, window, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(*calls.borrow(), [true, false, false]);
+    workbench.update_in(cx, |workbench, window, cx| {
         let children = vec![json!({ "commands": [id, { "command": id, "args": { "webview": "preview" } }] })];
         drop(workbench.execute_command_with_owner("runCommands", children, Some(Default::default()), window, cx));
     });
     cx.run_until_parked();
-    assert_eq!(*calls.borrow(), [true, false, true, true, true]);
+    assert_eq!(*calls.borrow(), [true, false, false, true, true]);
 }
 
 #[test]

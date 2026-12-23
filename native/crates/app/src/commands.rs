@@ -19,7 +19,7 @@ pub(crate) enum WebviewCommandTarget {
     /// Extension activation outlived the menu. Dismissal may have left no keyboard owner.
     DeferredPage(WebviewMenuOwner),
     Batch(WebviewMenuOwner),
-    /// Untagged extension-host batches still need to classify their own children.
+    /// Each extension-host batch child is classified from its own arguments.
     ForwardedBatch,
     Unavailable,
 }
@@ -177,10 +177,11 @@ impl Workbench {
     pub(crate) fn execute_forwarded_command(&mut self, id: &str, args: Vec<Value>, target: Option<WebviewCommandTarget>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let target = match target {
             None | Some(WebviewCommandTarget::ForwardedBatch) => {
-                if args.first().is_some_and(|arg| arg.get("webview").is_some()) {
-                    Some(WebviewCommandTarget::Unavailable)
+                // An envelope's JSON tag cannot grant or deny access for its children.
+                if id == "runCommands" {
+                    Some(WebviewCommandTarget::ForwardedBatch)
                 } else {
-                    (id == "runCommands").then_some(WebviewCommandTarget::ForwardedBatch)
+                    args.first().and_then(|arg| arg.get("webview")).map(|_| WebviewCommandTarget::Unavailable)
                 }
             }
             owner => owner,

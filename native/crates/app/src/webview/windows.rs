@@ -161,6 +161,10 @@ impl Host {
         self.menu_clip.wait_for_focus()
     }
 
+    pub(crate) fn expire_menu_focus(&self, waiter: futures::channel::oneshot::Receiver<()>) {
+        self.menu_clip.expire_focus(waiter);
+    }
+
     pub(crate) fn restore_pending_focus(&self, window: &Window, cx: &gpui::App) {
         if self.menu_clip.pending_focus.get().is_none() {
             return;
@@ -594,6 +598,14 @@ impl MenuClip {
         Some(receiver)
     }
 
+    fn expire_focus(&self, mut waiter: futures::channel::oneshot::Receiver<()>) {
+        // Replacing a request drops its senders. A late timer must never cancel
+        // a newer request for the same host.
+        if matches!(waiter.try_recv(), Ok(None)) {
+            self.cancel_focus();
+        }
+    }
+
     fn cancel_focus(&self) {
         self.pending_focus.set(None);
         self.focus_waiters.borrow_mut().clear();
@@ -698,6 +710,33 @@ fn clipboard_waits_for_menu_recovery_and_cancels_on_replacement() {
     let mut replaced = clip.wait_for_focus().unwrap();
     clip.update(true, RECT::default(), std::iter::empty(), |_| {}, |_| true);
     assert!(replaced.try_recv().is_err());
+}
+
+#[test]
+fn timed_out_clipboard_request_cannot_restore_focus_on_a_later_paint() {
+    let clip = MenuClip::default();
+    let frame = RECT { right: 100, bottom: 200, ..RECT::default() };
+    clip.update(true, frame, [frame].into_iter(), |_| {}, |_| true);
+    clip.update(false, frame, std::iter::empty(), |_| {}, |_| false);
+    clip.pending_focus.set(Some(HWND::default()));
+    let expired = clip.wait_for_focus().unwrap();
+    clip.expire_focus(expired);
+    clip.update(false, frame, std::iter::empty(), |_| {}, |_| true);
+    assert!(!clip.blocked.get());
+    clip.restore_focus(true, || panic!("timed-out request moved focus"));
+}
+
+#[test]
+fn a_timeout_from_an_old_menu_leaves_the_new_focus_request_intact() {
+    let clip = MenuClip::default();
+    clip.pending_focus.set(Some(HWND::default()));
+    let old = clip.wait_for_focus().unwrap();
+    clip.cancel_focus();
+    clip.pending_focus.set(Some(HWND::default()));
+    let mut current = clip.wait_for_focus().unwrap();
+    clip.expire_focus(old);
+    clip.restore_focus(true, || {});
+    assert_eq!(current.try_recv().unwrap(), Some(()));
 }
 
 #[test]

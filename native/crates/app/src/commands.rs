@@ -185,10 +185,8 @@ impl Workbench {
             }
             owner => owner,
         };
-        if matches!(target, Some(WebviewCommandTarget::Unavailable))
-            && let Some(command) = clipboard_command(id) {
-            return Outcome::Ready(Err(missing_webview_error(command)));
-        }
+        // Only the built-in webview route needs a live owner. Activation may
+        // supply an override that does not use the workbench selection at all.
         self.execute_command_for_target(id, args, target, window, cx)
     }
 

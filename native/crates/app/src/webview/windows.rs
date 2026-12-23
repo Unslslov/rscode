@@ -143,14 +143,22 @@ impl Host {
             self.clip_menus(window, &[]);
         }
         let blocked = self.menu_clip.blocked.get();
+        self.menu_clip.cancel_focus();
         self.menu_clip.pending_focus.set(blocked.then_some(previous));
         !blocked
     }
 
     pub(crate) fn cancel_pending_focus_for(&self, target: &View) {
         if self.menu_clip.pending_focus.get().is_some() && self.parent_window().is_some_and(|parent| Some(parent) == target.parent_window()) {
-            self.menu_clip.pending_focus.set(None);
+            self.menu_clip.cancel_focus();
         }
+    }
+
+    pub(crate) fn wait_for_menu_focus(&self, window: &Window) -> Option<futures::channel::oneshot::Receiver<()>> {
+        if !self.belongs_to(window) {
+            return None;
+        }
+        self.menu_clip.wait_for_focus()
     }
 
     pub(crate) fn restore_pending_focus(&self, window: &Window, cx: &gpui::App) {
@@ -162,9 +170,7 @@ impl Host {
         let current = unsafe { GetFocus() };
         let eligible = !self.closed.get() && self.placed.get() && window.is_window_active()
             && window.focused(cx).is_none() && self.belongs_to(window) && self.menu_clip.focus_unchanged(current, gpui_hwnd(window));
-        if self.menu_clip.take_pending_focus(eligible) {
-            self.move_focus();
-        }
+        self.menu_clip.restore_focus(eligible, || self.move_focus());
     }
 
     pub(crate) fn retry_menu_clip(&self) -> bool {
@@ -249,7 +255,7 @@ impl Native {
 
     /// Gives the keyboard back to GPUI's window.
     pub(super) fn release_keyboard(&self) {
-        self.host.menu_clip.pending_focus.set(None);
+        self.host.menu_clip.cancel_focus();
         if self.has_keyboard() {
             // SAFETY: GPUI's window, alive while its webviews are.
             let _ = unsafe { SetFocus(Some(self.parent)) };
@@ -569,6 +575,7 @@ struct MenuClip {
     failed_clear: Cell<bool>,
     /// Owned by this native host only. A replacement starts without a focus request.
     pending_focus: Cell<Option<HWND>>,
+    focus_waiters: RefCell<Vec<futures::channel::oneshot::Sender<()>>>,
     delayed_retry: Cell<bool>,
     region: RefCell<Option<(RECT, Vec<RECT>)>>,
 }
@@ -578,9 +585,33 @@ impl MenuClip {
         current == parent || self.pending_focus.get() == Some(current)
     }
 
+    fn wait_for_focus(&self) -> Option<futures::channel::oneshot::Receiver<()>> {
+        self.pending_focus.get()?;
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let mut waiters = self.focus_waiters.borrow_mut();
+        waiters.retain(|waiter| !waiter.is_canceled());
+        waiters.push(sender);
+        Some(receiver)
+    }
+
+    fn cancel_focus(&self) {
+        self.pending_focus.set(None);
+        self.focus_waiters.borrow_mut().clear();
+    }
+
+    fn restore_focus(&self, eligible: bool, move_focus: impl FnOnce()) {
+        if self.take_pending_focus(eligible) {
+            let waiting = self.focus_waiters.take();
+            move_focus();
+            for waiter in waiting {
+                let _ = waiter.send(());
+            }
+        }
+    }
+
     fn take_pending_focus(&self, eligible: bool) -> bool {
         if !eligible {
-            self.pending_focus.set(None);
+            self.cancel_focus();
         }
         !self.blocked.get() && self.pending_focus.take().is_some()
     }
@@ -602,7 +633,7 @@ impl MenuClip {
 
     fn update(&self, open: bool, frame: RECT, holes: impl Iterator<Item = RECT>, enable: impl FnOnce(bool), apply: impl FnOnce(&[RECT]) -> bool) {
         if open {
-            self.pending_focus.set(None);
+            self.cancel_focus();
         }
         let next = open.then(|| (frame, holes.collect::<Vec<_>>())).filter(|(_, holes)| !holes.is_empty());
         let changed = *self.region.borrow() != next;
@@ -641,6 +672,32 @@ fn a_sibling_focused_before_the_request_does_not_cancel_it() {
     assert!(clip.focus_unchanged(sibling, parent));
     assert!(clip.focus_unchanged(parent, parent));
     assert!(!clip.focus_unchanged(other, parent));
+}
+
+#[test]
+fn clipboard_waits_for_menu_recovery_and_cancels_on_replacement() {
+    let clip = MenuClip::default();
+    assert!(clip.wait_for_focus().is_none());
+    clip.blocked.set(true);
+    clip.pending_focus.set(Some(HWND::default()));
+    drop(clip.wait_for_focus().unwrap());
+    let mut child = clip.wait_for_focus().unwrap();
+    assert_eq!(clip.focus_waiters.borrow().len(), 1);
+    clip.restore_focus(true, || panic!("still blocked"));
+    assert_eq!(child.try_recv().unwrap(), None);
+    clip.blocked.set(false);
+    clip.restore_focus(true, || assert_eq!(child.try_recv().unwrap(), None));
+    assert_eq!(child.try_recv().unwrap(), Some(()));
+    clip.restore_focus(true, || panic!("already restored"));
+
+    clip.pending_focus.set(Some(HWND::default()));
+    let mut stale = clip.wait_for_focus().unwrap();
+    clip.restore_focus(false, || panic!("focus moved"));
+    assert!(stale.try_recv().is_err());
+    clip.pending_focus.set(Some(HWND::default()));
+    let mut replaced = clip.wait_for_focus().unwrap();
+    clip.update(true, RECT::default(), std::iter::empty(), |_| {}, |_| true);
+    assert!(replaced.try_recv().is_err());
 }
 
 #[test]

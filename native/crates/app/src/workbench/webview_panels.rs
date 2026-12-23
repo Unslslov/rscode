@@ -1069,9 +1069,44 @@ impl Workbench {
     /// index.html `handleInnerKeydown` prevents these keys except Select All and forwards them as `did-keydown`.
     /// On Windows the host page leaves paste shortcuts to WebView2.
     /// shortcut: a custom menu's item (`action-menu-item`) with the focus does not count as the active webview editor's.
-    pub(super) fn run_in_webview(&mut self, command: &str, args: &[Value], window: &Window, cx: &App) -> Option<Outcome> {
+    pub(super) fn run_in_webview(&mut self, command: &str, args: &[Value], window: &mut Window, cx: &mut Context<Self>) -> Option<Outcome> {
+        let target = self.webview_panels.context_menu_panel.clone();
+        #[cfg(target_os = "windows")]
+        if let Some(WebviewCommandTarget::Batch(owner)) = &target
+            && matches!(command, "cut" | "copy" | "paste")
+            && let Some(page) = self.webview_panels.panels.iter().find(|panel| panel.handle == owner.handle)
+                .and_then(|panel| panel.webview.as_ref()).filter(|page| owner.owns(page))
+            && let Some(focus) = page.view().wait_for_menu_focus(window)
+        {
+            // Suspend only this child. The enclosing runCommands awaits the outcome,
+            // so earlier effects are never replayed and later steps cannot overtake it.
+            let (sender, receiver) = futures::channel::oneshot::channel();
+            let command = command.to_owned();
+            // A permanent region failure must not block the caller indefinitely.
+            let timeout = cx.background_executor().timer(std::time::Duration::from_secs(5));
+            cx.spawn_in(window, async move |workbench, cx| {
+                let recovered = futures::future::select(focus, Box::pin(timeout)).await;
+                let result = if matches!(recovered, futures::future::Either::Left((Ok(()), _))) {
+                    workbench.update_in(cx, |workbench, window, cx| {
+                        workbench.edit_webview_for_target(&command, &[], target.as_ref(), window, cx)
+                    }).ok().flatten()
+                } else {
+                    None
+                };
+                let result = match result {
+                    Some(Outcome::Ready(result)) => result,
+                    _ => Err(crate::commands::missing_webview_error(&command)),
+                };
+                let _ = sender.send(result);
+            }).detach();
+            return Some(Outcome::Pending(receiver));
+        }
+        self.edit_webview_for_target(command, args, target.as_ref(), window, cx)
+    }
+
+    fn edit_webview_for_target(&mut self, command: &str, args: &[Value], target: Option<&WebviewCommandTarget>, window: &Window, cx: &App) -> Option<Outcome> {
         // Only None allows the caller to use the workbench selection instead.
-        let webview = if let Some(target) = self.webview_panels.context_menu_panel.as_ref()
+        let webview = if let Some(target) = target
             && matches!(command, "cut" | "copy" | "paste")
         {
             let unavailable = || Some(Outcome::Ready(Err(crate::commands::missing_webview_error(command))));

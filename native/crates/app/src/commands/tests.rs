@@ -161,7 +161,7 @@ fn refused_copy_stops_nested_and_outer_clipboard_consumers(cx: &mut TestAppConte
         let cut = "editor.action.clipboardCutAction";
         let copy = "editor.action.clipboardCopyAction";
         let paste = "editor.action.clipboardPasteAction";
-        for id in ["first", "middle", "last", cut, copy, paste] {
+        for id in ["first", "middle", "last", cut, paste] {
             let recorded = calls.clone();
             workbench.commands.register(id, move |_, _, _, _| {
                 recorded.borrow_mut().push(id);
@@ -179,7 +179,7 @@ fn refused_copy_stops_nested_and_outer_clipboard_consumers(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn only_forwarded_batches_classify_tagged_children(cx: &mut TestAppContext) {
+fn nested_forwarded_clipboard_commands_reach_registered_overrides(cx: &mut TestAppContext) {
     let (workbench, cx, _host) = workbench_with_host(cx);
     let calls = Rc::new(RefCell::new(Vec::new()));
     let recorded = calls.clone();
@@ -197,8 +197,10 @@ fn only_forwarded_batches_classify_tagged_children(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     let Outcome::Pending(mut reply) = forwarded else { panic!("expected batch") };
-    assert_eq!(reply.try_recv().unwrap(), Some(Err(super::missing_webview_error("copy"))));
-    assert_eq!(*calls.borrow(), [json!("native")]);
+    assert_eq!(reply.try_recv().unwrap(), Some(Ok(Value::Null)));
+    let calls = calls.borrow();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.contains(&json!("native")) && calls.contains(&json!("forwarded")));
 }
 
 #[gpui::test]
@@ -208,21 +210,22 @@ fn delegated_clipboard_actions_never_substitute_the_current_selection(cx: &mut T
     let calls = Rc::new(RefCell::new(Vec::new()));
     let recorded = calls.clone();
     workbench.update_in(cx, |workbench, window, cx| {
+        let args = vec![json!({ "webview": "preview" })];
+        assert!(matches!(workbench.execute_forwarded_command(id, args.clone(), None, window, cx), Outcome::Ready(Err(error)) if error["code"] == "NoWebviewMenuTarget"));
         workbench.commands.register(id, move |workbench, _, _, _| {
             recorded.borrow_mut().push(workbench.webview_panels.context_menu_panel.is_some());
             Outcome::done()
         });
-        let args = vec![json!({ "webview": "preview" })];
-        assert!(matches!(workbench.execute_forwarded_command(id, args.clone(), None, window, cx), Outcome::Ready(Err(_))));
+        assert!(matches!(workbench.execute_forwarded_command(id, args.clone(), None, window, cx), Outcome::Ready(Ok(_))));
         let forwarded = vec![json!({ "webview": "preview", "commands": [id] })];
         drop(workbench.execute_forwarded_command("runCommands", forwarded, None, window, cx));
-        assert!(calls.borrow().is_empty());
+        assert_eq!(*calls.borrow(), [true]);
         drop(workbench.execute_command(id, args, window, cx));
         let children = vec![json!({ "commands": [id, { "command": id, "args": { "webview": "preview" } }] })];
         drop(workbench.execute_command_with_owner("runCommands", children, Some(Default::default()), window, cx));
     });
     cx.run_until_parked();
-    assert_eq!(*calls.borrow(), [false, true, true]);
+    assert_eq!(*calls.borrow(), [true, false, true, true, true]);
 }
 
 #[test]

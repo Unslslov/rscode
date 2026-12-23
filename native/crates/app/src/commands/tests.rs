@@ -281,7 +281,8 @@ fn clipboard_targets_respect_focus_after_dismissal() {
     assert!(!deferred.permits_clipboard(false, true, true));
     assert!(!deferred.permits_clipboard(true, true, true));
     assert!(!deferred.permits_clipboard(true, false, false));
-    let batch = Batch(Default::default());
+    let batch = Batch(Default::default()).deferred();
+    assert!(matches!(batch, Batch(_)), "a contributed callback must retain the batch focus policy");
     assert!(batch.permits_clipboard(true, true, false));
     assert_eq!(batch.permits_clipboard(false, true, false), cfg!(target_os = "linux"));
     assert!(!batch.permits_clipboard(false, true, true));
@@ -295,6 +296,9 @@ fn clipboard_targets_respect_focus_after_dismissal() {
 #[test]
 fn sidebar_handoff_precedes_a_later_native_click() {
     let batch = super::WebviewCommandTarget::Batch(Default::default());
+    assert!(super::needs_batch_handoff("workbench.action.focusSideBar", true));
+    assert!(super::needs_batch_handoff("workbench.action.focusSideBar", false), "repeat after a native click");
+    assert!(!super::needs_batch_handoff("editor.action.clipboardCopyAction", false));
     // WebView2 still reports keyboard ownership in both cases.
     assert!(!batch.permits_keyboard_clipboard(true, true, true, false), "new sidebar focus must block Cut");
     assert!(batch.permits_keyboard_clipboard(true, true, true, true), "a later native click must allow Copy");
@@ -350,6 +354,21 @@ fn contributed_menu_context_is_valid_only_during_its_host_call(cx: &mut TestAppC
     let Outcome::Pending(mut reply) = outcome else { panic!("expected contributed command") };
     assert_eq!(reply.try_recv().unwrap(), Some(Ok(Value::Null)));
     assert_eq!(callback(context, cx), false);
+
+    // The same contributed command inside a batch must retain the stricter keyboard rule.
+    let outcome = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.commands.register(copy, |workbench, _, _, _| {
+            Outcome::Ready(Ok(json!(matches!(workbench.webview_panels.context_menu_panel, Some(super::WebviewCommandTarget::Batch(_))))))
+        });
+        let batch = super::WebviewCommandTarget::Batch(Default::default());
+        workbench.execute_forwarded_command(id, vec![json!({ "webview": "preview" })], Some(batch), window, cx)
+    });
+    let message = host.try_iter().find(|call| call.method == "$executeContributedCommand").unwrap();
+    assert_eq!(callback(message.args[1].clone(), cx), true);
+    message.reply.unwrap().send(Ok(Value::Null)).unwrap();
+    cx.run_until_parked();
+    let Outcome::Pending(mut reply) = outcome else { panic!("expected contributed command") };
+    assert_eq!(reply.try_recv().unwrap(), Some(Ok(Value::Null)));
 }
 
 #[gpui::test]

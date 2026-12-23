@@ -25,6 +25,13 @@ pub(crate) enum WebviewCommandTarget {
 }
 
 impl WebviewCommandTarget {
+    fn deferred(self) -> Self {
+        match self {
+            Self::Page(page) => Self::DeferredPage(page),
+            other => other,
+        }
+    }
+
     pub(crate) fn menu_owner(&self) -> Option<&WebviewMenuOwner> {
         match self {
             Self::Page(owner) | Self::DeferredPage(owner) | Self::Batch(owner) => Some(owner),
@@ -47,6 +54,13 @@ impl WebviewCommandTarget {
             Self::ForwardedBatch | Self::Unavailable => false,
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn needs_batch_handoff(id: &str, changed: bool) -> bool {
+    // GPUI can still report the sidebar after a native click. A repeated
+    // sidebar command explicitly requests the keyboard again.
+    changed || id == "workbench.action.focusSideBar"
 }
 
 fn clipboard_command(id: &str) -> Option<&'static str> {
@@ -97,7 +111,7 @@ struct MenuInvocation {
     host: u32,
     window: gpui::WindowId,
     view_type: String,
-    owner: WebviewMenuOwner,
+    target: WebviewCommandTarget,
 }
 
 /// Registrations of one id stack: the newest runs, and removing it brings back the one under it.
@@ -198,7 +212,8 @@ impl Workbench {
     }
 
     pub(crate) fn call_contributed_command(&mut self, id: &str, mut args: Vec<Value>, window: &Window, cx: &mut Context<Self>) -> Outcome {
-        let invocation = self.webview_panels.context_menu_panel.as_ref().and_then(WebviewCommandTarget::menu_owner).and_then(|owner| {
+        let invocation = self.webview_panels.context_menu_panel.as_ref().and_then(|target| {
+            target.menu_owner()?;
             let context = args.first_mut()?.as_object_mut()?;
             let view_type = context.get("webview")?.as_str()?.to_owned();
             if context.contains_key(MENU_INVOCATION) {
@@ -207,7 +222,7 @@ impl Workbench {
             let key = crate::debug::generate_uuid();
             context.insert(MENU_INVOCATION.into(), json!(key));
             self.commands.menu_invocations.insert(key.clone(), MenuInvocation {
-                host: self.extension_host_starts, window: window.window_handle().window_id(), view_type, owner: owner.clone(),
+                host: self.extension_host_starts, window: window.window_handle().window_id(), view_type, target: target.clone().deferred(),
             });
             Some(key)
         });
@@ -243,7 +258,7 @@ impl Workbench {
                         let invocation = arg.get(MENU_INVOCATION).and_then(Value::as_str).and_then(|key| self.commands.menu_invocations.get(key));
                         let target = match invocation {
                             Some(call) if self.is_current_host(call.host) && call.window == window.window_handle().window_id()
-                                && tag.as_str() == Some(call.view_type.as_str()) => WebviewCommandTarget::DeferredPage(call.owner.clone()),
+                                && tag.as_str() == Some(call.view_type.as_str()) => call.target.clone(),
                             _ => WebviewCommandTarget::Unavailable,
                         };
                         arg.remove(MENU_INVOCATION);
@@ -283,10 +298,7 @@ impl Workbench {
         }
         let (sender, receiver) = oneshot::channel();
         let id = id.to_owned();
-        let owner = owner.map(|target| match target {
-            WebviewCommandTarget::Page(page) => WebviewCommandTarget::DeferredPage(page),
-            other => other,
-        });
+        let owner = owner.map(WebviewCommandTarget::deferred);
         let start = self.extension_host_starts;
         cx.spawn_in(window, async move |workbench, cx| {
             // A dropped reply must not send this invocation to a replacement host.
@@ -320,7 +332,7 @@ impl Workbench {
         let outcome = handler(self, args, window, cx);
         self.webview_panels.context_menu_panel = previous;
         #[cfg(target_os = "windows")]
-        if let Some(before) = batch_focus && before != window.focused(cx) {
+        if let Some(before) = batch_focus && needs_batch_handoff(id, before != window.focused(cx)) {
             self.handoff_batch_focus(window, window.focused(cx));
         }
         if let Some(before) = before

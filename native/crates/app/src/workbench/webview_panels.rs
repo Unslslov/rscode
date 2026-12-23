@@ -35,9 +35,9 @@ pub(super) const WEBVIEW_INPUT: &str = "workbench.editors.webviewInput";
 const VIEW_TYPE_PREFIX: &str = "mainThreadWebview-";
 
 #[cfg(any(test, target_os = "windows"))]
-fn clipboard_still_current(sequence: Option<u32>, current: impl FnOnce() -> u32) -> bool {
-    // Zero means the sequence could not be read. Fail closed for a delayed paste.
-    sequence.is_none_or(|before| before != 0 && before == current())
+fn clipboard_still_current(sequence: u32, current: u32) -> bool {
+    // Cut and Copy must not overwrite a newer write. Zero means the sequence was unavailable.
+    sequence != 0 && sequence == current
 }
 
 #[cfg(any(test, target_os = "windows"))]
@@ -120,7 +120,6 @@ pub(super) struct WebviewPanel {
     icon: Option<(PathBuf, PathBuf)>,
     /// Created when the editor first shows; released while hidden unless `retainContextWhenHidden`.
     pub(super) webview: Option<Webview>,
-    #[cfg(target_os = "windows")]
     document_generation: u64,
     /// overlayWebview.ts `_firstLoadPendingMessages`: the messages posted before the first webview was made.
     pub(super) first_load_messages: Option<Vec<Value>>,
@@ -795,6 +794,9 @@ impl Workbench {
                 }
             }
             "did-context-menu" => {
+                // A content refresh can overtake an event queued by the previous frame.
+                #[cfg(target_os = "windows")]
+                let Some(document_generation) = data["rscodeDocumentGeneration"].as_u64().filter(|generation| *generation == panel.document_generation) else { return };
                 // webviewElement.ts: the menu at the press, with the `data-vscode-context` keys and the webview id.
                 let (view_type, origin) = (panel.view_type.clone(), panel.bounds.get().origin);
                 let mut context = self.key_context(window);
@@ -814,13 +816,9 @@ impl Workbench {
                     handle: event.id,
                     instance: None,
                     #[cfg(target_os = "windows")]
-                    document_generation: 0,
+                    document_generation,
                 };
                 if let Some(panel) = self.webview_panel_mut(&owner.handle) && let Some(webview) = panel.webview.as_mut() {
-                    #[cfg(target_os = "windows")]
-                    {
-                        owner.document_generation = panel.document_generation;
-                    }
                     owner.instance = Some(webview.instance());
                     // The native right-click can beat the next did-focus poll. The GPUI
                     // handle then predates the click and must not be saved for dismissal.
@@ -1142,13 +1140,13 @@ impl Workbench {
             let (sender, receiver) = futures::channel::oneshot::channel();
             let command = command.to_owned();
             // A permanent region failure must not block the caller indefinitely.
-            let sequence = (command == "paste").then(webview::clipboard_sequence);
+            let sequence = webview::clipboard_sequence();
             let timeout = cx.background_executor().timer(std::time::Duration::from_secs(5));
             cx.spawn_in(window, async move |workbench, cx| {
                 use futures::future::{Either, select};
                 let result = match select(focus, Box::pin(timeout)).await {
                     Either::Left((Ok(()), _)) => workbench.update_in(cx, |workbench, window, cx| {
-                        if !clipboard_still_current(sequence, webview::clipboard_sequence) {
+                        if !clipboard_still_current(sequence, webview::clipboard_sequence()) {
                             return None;
                         }
                         workbench.edit_webview_for_target(&command, &[], Some(&recovered_target), window, cx)
@@ -1297,7 +1295,6 @@ impl WebviewPanel {
             state: Value::Null,
             icon: None,
             webview: None,
-            #[cfg(target_os = "windows")]
             document_generation: 0,
             first_load_messages: Some(Vec::new()),
             custom,
@@ -1338,10 +1335,7 @@ impl WebviewPanel {
     /// webviewElement.ts `doUpdateContent`.
     pub(super) fn update_content(&mut self) {
         // A content message replaces the inner document without replacing the native host.
-        #[cfg(target_os = "windows")]
-        {
-            self.document_generation = self.document_generation.wrapping_add(1);
-        }
+        self.document_generation = self.document_generation.wrapping_add(1);
         let Some(webview) = &mut self.webview else { return };
         let allow_scripts = self.content_options["enableScripts"] == true;
         let allow_forms = self.content_options["enableForms"].as_bool().unwrap_or(allow_scripts);
@@ -1349,6 +1343,7 @@ impl WebviewPanel {
             "content",
             json!({
                 "contents": self.html,
+                "rscodeDocumentGeneration": self.document_generation,
                 "title": self.title,
                 "options": { "allowMultipleAPIAcquire": false, "allowScripts": allow_scripts, "allowForms": allow_forms, "allowFullscreen": self.allow_fullscreen },
                 "state": self.state,
@@ -1468,12 +1463,11 @@ mod tests {
     }
 
     #[test]
-    fn delayed_paste_requires_the_original_clipboard_sequence() {
-        assert!(clipboard_still_current(Some(13), || 13));
-        assert!(!clipboard_still_current(Some(13), || 14));
-        assert!(!clipboard_still_current(Some(0), || 0));
-        assert!(!clipboard_still_current(Some(13), || 0));
-        assert!(clipboard_still_current(None, || panic!("cut and copy do not read the clipboard")));
+    fn delayed_clipboard_edits_require_the_original_sequence() {
+        assert!(clipboard_still_current(13, 13));
+        assert!(!clipboard_still_current(13, 14));
+        assert!(!clipboard_still_current(0, 0));
+        assert!(!clipboard_still_current(13, 0));
     }
 
     #[test]
@@ -1692,9 +1686,18 @@ mod tests {
             let when = crate::contextkey::Expr::deserialize("webviewId == 'preview' && portItem");
             workbench.menus.push(MenuItem { menu: MenuId::WebviewContext, entry, title: "Port Item".into(), group: "navigation".into(), order: 0., when });
         });
+        #[cfg(target_os = "windows")]
+        workbench.update_in(cx, |workbench, window, cx| {
+            let panel = workbench.webview_panel_mut("h1").unwrap();
+            let data = json!({ "context": { "portItem": true }, "rscodeDocumentGeneration": panel.document_generation });
+            panel.update_content();
+            workbench.handle_webview_event(WebviewEvent { page_source: None, id: "h1".into(), channel: "did-context-menu".into(), data, read: None }, window, cx);
+            assert!(workbench.context_menu.is_none(), "a queued event from the previous document must be discarded");
+        });
         let right_click = |context: Value, cx: &mut gpui::VisualTestContext| {
             workbench.update_in(cx, |workbench, window, cx| {
-                let data = json!({ "clientX": 10, "clientY": 20, "context": context });
+                let generation = workbench.webview_panel_mut("h1").unwrap().document_generation;
+                let data = json!({ "clientX": 10, "clientY": 20, "context": context, "rscodeDocumentGeneration": generation });
                 workbench.handle_webview_event(WebviewEvent { page_source: None, id: "h1".into(), channel: "did-context-menu".into(), data, read: None }, window, cx);
                 #[cfg(target_os = "windows")]
                 {
@@ -1731,7 +1734,8 @@ mod tests {
         assert_eq!(args, [json!({ "portItem": true, "preventDefaultContextMenuItems": true, "webview": "preview" })]);
         workbench.update_in(cx, |workbench, window, cx| {
             // A second panel with no applicable actions cannot steal the first menu's focus or command target.
-            let data = json!({ "context": { "preventDefaultContextMenuItems": true } });
+            let generation = workbench.webview_panel_mut("h2").unwrap().document_generation;
+            let data = json!({ "context": { "preventDefaultContextMenuItems": true }, "rscodeDocumentGeneration": generation });
             workbench.handle_webview_event(WebviewEvent { page_source: None, id: "h2".into(), channel: "did-context-menu".into(), data, read: None }, window, cx);
             assert_eq!(workbench.context_menu.as_ref().unwrap().webview_panel.as_ref().unwrap().handle, "h1");
             assert!(workbench.webview_panels.context_menu_panel.is_none());

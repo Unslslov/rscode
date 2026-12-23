@@ -32,6 +32,12 @@ impl WebviewCommandTarget {
         }
     }
 
+    // A native click leaves the last GPUI handle in place until the page's focus poll.
+    pub(crate) fn permits_keyboard_clipboard(&self, keyboard: bool, active: bool, non_text_focus: bool, unchanged: bool) -> bool {
+        let competing = cfg!(target_os = "windows") && non_text_focus && !unchanged;
+        self.permits_clipboard(keyboard, active, competing)
+    }
+
     pub(crate) fn permits_clipboard(&self, page_focused: bool, active_window: bool, competing_focus: bool) -> bool {
         match self {
             Self::Page(_) => true,
@@ -315,7 +321,7 @@ impl Workbench {
         self.webview_panels.context_menu_panel = previous;
         #[cfg(target_os = "windows")]
         if let Some(before) = batch_focus && before != window.focused(cx) {
-            self.release_webview_for_batch_input(window);
+            self.handoff_batch_focus(window, window.focused(cx));
         }
         if let Some(before) = before
             && let Some(message) = self.editors.active().and_then(|editor| editor.cursor_change_announcement(&before))

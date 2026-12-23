@@ -75,9 +75,16 @@ pub struct WebviewPanels {
 pub(crate) struct WebviewMenuOwner {
     handle: String,
     instance: Option<webview::WebviewInstance>,
+    #[cfg(target_os = "windows")]
+    document_generation: u64,
 }
 
 impl WebviewMenuOwner {
+    #[cfg(target_os = "windows")]
+    fn matches_document(&self, panel: &WebviewPanel) -> bool {
+        self.handle == panel.handle && self.document_generation == panel.document_generation
+    }
+
     fn owns(&self, webview: &Webview) -> bool {
         self.instance.as_ref().is_some_and(|instance| instance.matches(&webview.instance()))
     }
@@ -113,6 +120,8 @@ pub(super) struct WebviewPanel {
     icon: Option<(PathBuf, PathBuf)>,
     /// Created when the editor first shows; released while hidden unless `retainContextWhenHidden`.
     pub(super) webview: Option<Webview>,
+    #[cfg(target_os = "windows")]
+    document_generation: u64,
     /// overlayWebview.ts `_firstLoadPendingMessages`: the messages posted before the first webview was made.
     pub(super) first_load_messages: Option<Vec<Value>>,
     pub(super) custom: Option<CustomEditor>,
@@ -455,6 +464,11 @@ impl Workbench {
                         continue;
                     }
                     webview.release_keyboard();
+                    #[cfg(target_os = "windows")]
+                    if webview.has_keyboard() {
+                        // A failed handoff is not evidence of a later native click.
+                        self.webview_panels.last_gpui_focus = None;
+                    }
                 }
                 (Some(webview), false) if panel.retain_context_when_hidden => webview.hide(),
                 (Some(_), false) => panel.webview = None,
@@ -796,8 +810,17 @@ impl Workbench {
                 }
                 // Close the old menu before saving a new selection, even on the same page.
                 self.dismiss_replaced_webview_menu();
-                let mut owner = WebviewMenuOwner { handle: event.id, instance: None };
-                if let Some(webview) = self.webview_panel_mut(&owner.handle).and_then(|panel| panel.webview.as_mut()) {
+                let mut owner = WebviewMenuOwner {
+                    handle: event.id,
+                    instance: None,
+                    #[cfg(target_os = "windows")]
+                    document_generation: 0,
+                };
+                if let Some(panel) = self.webview_panel_mut(&owner.handle) && let Some(webview) = panel.webview.as_mut() {
+                    #[cfg(target_os = "windows")]
+                    {
+                        owner.document_generation = panel.document_generation;
+                    }
                     owner.instance = Some(webview.instance());
                     // The native right-click can beat the next did-focus poll. The GPUI
                     // handle then predates the click and must not be saved for dismissal.
@@ -1086,12 +1109,14 @@ impl Workbench {
         {
             let input = (self.editor_focus.is_focused(window) && self.editors.active().is_some())
                 || self.focused_input(window).and_then(|id| self.input_box(id)).is_some();
-            // A sidebar or other non-text control can take GPUI focus before
-            // paint releases the old native child. Only text inputs have the
-            // explicit keyboard handoff in release_webview_for_batch_input.
-            let competing = cfg!(target_os = "windows") && !input && window.focused(cx).is_some();
+            let non_text_focus = !input && window.focused(cx).is_some();
+            #[cfg(target_os = "windows")]
+            let unchanged = self.webview_panels.last_gpui_focus.as_ref().and_then(|handle| handle.upgrade())
+                .is_some_and(|handle| handle.is_focused(window));
+            #[cfg(not(target_os = "windows"))]
+            let unchanged = false;
             if (!input || cfg!(target_os = "windows")) && let Some(page) = self.keyboard_webview() {
-                if !batch.permits_clipboard(page.has_keyboard(), window.is_window_active(), competing) {
+                if !batch.permits_keyboard_clipboard(page.has_keyboard(), window.is_window_active(), non_text_focus, unchanged) {
                     return Some(Outcome::Ready(Err(crate::commands::missing_webview_error(command))));
                 }
                 #[cfg(target_os = "windows")]
@@ -1107,7 +1132,7 @@ impl Workbench {
         }
         #[cfg(target_os = "windows")]
         if clipboard && let Some(owner) = target.as_ref().and_then(WebviewCommandTarget::menu_owner)
-            && let Some(page) = self.webview_panels.panels.iter().find(|panel| panel.handle == owner.handle)
+            && let Some(page) = self.webview_panels.panels.iter().find(|panel| owner.matches_document(panel))
                 .and_then(|panel| panel.webview.as_ref()).filter(|page| owner.owns(page))
             && let Some(focus) = page.view().wait_for_menu_focus(window)
         {
@@ -1154,7 +1179,7 @@ impl Workbench {
             let Some(index) = panels.iter().position(|panel| panel.handle == owner.handle) else { return unavailable() };
             let Some(page) = panels[index].webview.as_ref().filter(|page| owner.owns(page)) else { return unavailable() };
             #[cfg(target_os = "windows")]
-            if page.view().menu_blocks_input() {
+            if !owner.matches_document(&panels[index]) || page.view().menu_blocks_input() {
                 return unavailable();
             }
             if !matches!(target, WebviewCommandTarget::Page(_)) {
@@ -1190,13 +1215,20 @@ impl Workbench {
     // Complete a deliberate GPUI handoff before the next batch child, without
     // waiting for paint. Any later native click then wins over the stale GPUI handle.
     #[cfg(target_os = "windows")]
-    pub(crate) fn release_webview_for_batch_input(&mut self, window: &Window) {
-        if (self.editor_focus.is_focused(window) || self.focused_input(window).is_some())
-            && let Some(page) = self.keyboard_webview()
-            && page.view().belongs_to(window)
-        {
+    pub(crate) fn handoff_batch_focus(&mut self, window: &Window, focus: Option<gpui::FocusHandle>) {
+        self.webview_panels.last_gpui_focus = None;
+        let Some(focus) = focus else { return };
+        if let Some(page) = self.keyboard_webview() {
+            if !page.view().belongs_to(window) {
+                return;
+            }
             page.release_keyboard();
+            if page.has_keyboard() {
+                return;
+            }
         }
+        // Only a successful handoff makes subsequent native ownership evidence of a new click.
+        self.webview_panels.last_gpui_focus = Some(focus.downgrade());
     }
 
     fn keyboard_webview(&mut self) -> Option<&mut Webview> {
@@ -1265,6 +1297,8 @@ impl WebviewPanel {
             state: Value::Null,
             icon: None,
             webview: None,
+            #[cfg(target_os = "windows")]
+            document_generation: 0,
             first_load_messages: Some(Vec::new()),
             custom,
             editor: None,
@@ -1303,6 +1337,11 @@ impl WebviewPanel {
 
     /// webviewElement.ts `doUpdateContent`.
     pub(super) fn update_content(&mut self) {
+        // A content message replaces the inner document without replacing the native host.
+        #[cfg(target_os = "windows")]
+        {
+            self.document_generation = self.document_generation.wrapping_add(1);
+        }
         let Some(webview) = &mut self.webview else { return };
         let allow_scripts = self.content_options["enableScripts"] == true;
         let allow_forms = self.content_options["enableForms"].as_bool().unwrap_or(allow_scripts);
@@ -1417,6 +1456,16 @@ pub(super) fn over_webviews(overlay: impl IntoElement) -> gpui::AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn content_refresh_invalidates_a_waiting_menu_edit() {
+        let mut panel = WebviewPanel::new("panel".into(), WEBVIEW_PANEL_SCHEME.into(), PathBuf::new(), "test", String::new(), &Value::Null, Value::Null, false, None);
+        let owner = WebviewMenuOwner { handle: panel.handle.clone(), document_generation: panel.document_generation, instance: None };
+        assert!(owner.matches_document(&panel));
+        panel.update_content();
+        assert!(!owner.matches_document(&panel));
+    }
 
     #[test]
     fn delayed_paste_requires_the_original_clipboard_sequence() {

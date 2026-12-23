@@ -292,8 +292,19 @@ fn clipboard_targets_respect_focus_after_dismissal() {
 }
 
 #[cfg(target_os = "windows")]
+#[test]
+fn sidebar_handoff_precedes_a_later_native_click() {
+    let batch = super::WebviewCommandTarget::Batch(Default::default());
+    // WebView2 still reports keyboard ownership in both cases.
+    assert!(!batch.permits_keyboard_clipboard(true, true, true, false), "new sidebar focus must block Cut");
+    assert!(batch.permits_keyboard_clipboard(true, true, true, true), "a later native click must allow Copy");
+    assert!(!batch.permits_keyboard_clipboard(false, true, true, true));
+    assert!(!batch.permits_keyboard_clipboard(true, false, true, true));
+}
+
+#[cfg(target_os = "windows")]
 #[gpui::test]
-fn sidebar_focus_stops_an_untagged_menu_cut(cx: &mut TestAppContext) {
+fn sidebar_focus_without_a_page_stops_an_untagged_menu_cut(cx: &mut TestAppContext) {
     let (workbench, cx, _host) = workbench_with_host(cx);
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();

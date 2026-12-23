@@ -1072,12 +1072,13 @@ impl Workbench {
     pub(super) fn run_in_webview(&mut self, command: &str, args: &[Value], window: &mut Window, cx: &mut Context<Self>) -> Option<Outcome> {
         let target = self.webview_panels.context_menu_panel.clone();
         let clipboard = matches!(command, "cut" | "copy" | "paste");
-        // An earlier batch step can deliberately focus the editor. Only an untagged
-        // child follows that selection, and only before waiting for native recovery.
+        // An earlier batch step can focus the editor or a text input such as Find.
+        // Follow that focus only for untagged children before native recovery starts.
         if clipboard && matches!(&target, Some(WebviewCommandTarget::Batch(_)))
             && !args.first().is_some_and(|arg| arg.get("webview").is_some())
-            && self.editor_focus.is_focused(window) && self.editors.active().is_some()
             && self.context_menu.is_none() && window.is_window_active()
+            && ((self.editor_focus.is_focused(window) && self.editors.active().is_some())
+                || self.focused_input(window).and_then(|id| self.input_box(id)).is_some())
         {
             return None;
         }
@@ -1540,6 +1541,40 @@ mod tests {
             let claimed = workbench.update_in(cx, |workbench, window, cx| workbench.custom_text_editor_undo(id, |_| None, window, cx).is_some());
             assert!(!claimed, "{id}");
         }
+    }
+
+    #[gpui::test]
+    fn native_menu_batch_pastes_into_find_only_for_untagged_children(cx: &mut gpui::TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let paste = "editor.action.clipboardPasteAction";
+        let outcome = workbench.update_in(cx, |workbench, window, cx| {
+            let doc = TextDocument::untitled(Path::new("Untitled-1"), "", None, &workbench.languages, &workbench.settings.lock().unwrap());
+            workbench.editors.open(doc, false);
+            window.blur(cx);
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("needle".to_owned()));
+            let nested = json!({ "command": "runCommands", "args": { "commands": [paste] } });
+            let batch = json!({ "webview": "preview", "commands": ["actions.find", nested] });
+            workbench.execute_command_with_owner("runCommands", vec![batch], Some(Default::default()), window, cx)
+        });
+        cx.run_until_parked();
+        let Outcome::Pending(mut reply) = outcome else { panic!("expected batch") };
+        assert_eq!(reply.try_recv().unwrap(), Some(Ok(Value::Null)));
+        let tagged = workbench.update_in(cx, |workbench, window, cx| {
+            assert!(workbench.find.find_focus.is_focused(window));
+            assert_eq!(workbench.find.find_input.value, "needle");
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("other".to_owned()));
+            let batch = json!({ "commands": [{ "command": paste, "args": { "webview": "preview" } }] });
+            workbench.execute_command_with_owner("runCommands", vec![batch], Some(Default::default()), window, cx)
+        });
+        cx.run_until_parked();
+        let Outcome::Pending(mut reply) = tagged else { panic!("expected batch") };
+        assert_eq!(reply.try_recv().unwrap(), Some(Err(crate::commands::missing_webview_error("paste"))));
+        workbench.read_with(cx, |workbench, _| assert_eq!(workbench.find.find_input.value, "needle"));
     }
 
     /// webviewElement.ts `did-context-menu`: `MenuId.WebviewContext` in the press's `data-vscode-context` keys and

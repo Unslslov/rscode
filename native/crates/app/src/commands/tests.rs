@@ -291,6 +291,56 @@ fn clipboard_targets_respect_focus_after_dismissal() {
     assert!(!Unavailable.permits_clipboard(true, true, false));
 }
 
+#[cfg(target_os = "windows")]
+#[gpui::test]
+fn sidebar_focus_stops_an_untagged_menu_cut(cx: &mut TestAppContext) {
+    let (workbench, cx, _host) = workbench_with_host(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let outcome = workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.execute_command("workbench.view.explorer", vec![], window, cx));
+        window.blur(cx);
+        let batch = json!({ "commands": ["workbench.action.focusSideBar", "editor.action.clipboardCutAction"] });
+        workbench.execute_command_with_owner("runCommands", vec![batch], Some(Default::default()), window, cx)
+    });
+    cx.run_until_parked();
+    let Outcome::Pending(mut reply) = outcome else { panic!("expected batch") };
+    assert_eq!(reply.try_recv().unwrap(), Some(Err(super::missing_webview_error("cut"))));
+    workbench.update_in(cx, |workbench, window, _| assert!(workbench.explorer.focus.is_focused(window)));
+}
+
+#[gpui::test]
+fn contributed_menu_context_is_valid_only_during_its_host_call(cx: &mut TestAppContext) {
+    let (workbench, cx, host) = workbench_with_host(cx);
+    let id = "test.forwardMenu";
+    let copy = "editor.action.clipboardCopyAction";
+    let outcome = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.answer_host_request("MainThreadCommands", "$registerCommand", &[json!(id)], window, cx).unwrap();
+        workbench.commands.register(copy, |workbench, args, _, _| {
+            assert!(args[0].get(super::MENU_INVOCATION).is_none());
+            Outcome::Ready(Ok(json!(matches!(workbench.webview_panels.context_menu_panel, Some(super::WebviewCommandTarget::DeferredPage(_))))))
+        });
+        let context = json!({ "webview": "preview", "section": "body" });
+        workbench.execute_command_with_owner(id, vec![context], Some(Default::default()), window, cx)
+    });
+    let message = host.try_iter().find(|call| call.method == "$executeContributedCommand").unwrap();
+    let context = message.args[1].clone();
+    assert_eq!(context["section"], "body");
+    let callback = |arg: Value, cx: &mut VisualTestContext| workbench.update_in(cx, |workbench, window, cx| {
+        workbench.answer_host_request("MainThreadCommands", "$executeCommand", &[json!(copy), json!([arg]), json!(false)], window, cx).unwrap()
+    });
+    assert_eq!(callback(context.clone(), cx), true);
+    let mut altered = context.clone();
+    altered["webview"] = json!("other");
+    assert_eq!(callback(altered, cx), false);
+    assert_eq!(callback(json!({ "webview": "preview" }), cx), false);
+    message.reply.unwrap().send(Ok(Value::Null)).unwrap();
+    cx.run_until_parked();
+    let Outcome::Pending(mut reply) = outcome else { panic!("expected contributed command") };
+    assert_eq!(reply.try_recv().unwrap(), Some(Ok(Value::Null)));
+    assert_eq!(callback(context, cx), false);
+}
+
 #[gpui::test]
 fn native_menu_batch_can_focus_an_editor_and_copy_its_selection(cx: &mut TestAppContext) {
     let (workbench, cx, _host) = workbench_with_host(cx);

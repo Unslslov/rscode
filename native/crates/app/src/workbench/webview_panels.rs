@@ -1080,13 +1080,20 @@ impl Workbench {
         let clipboard = matches!(command, "cut" | "copy" | "paste");
         // Untagged children follow the keyboard owner at dispatch. A native click
         // can precede did-focus, leaving the previous GPUI input handle in place.
-        if clipboard && matches!(&target, Some(WebviewCommandTarget::Batch(_)))
+        if clipboard && let Some(batch @ WebviewCommandTarget::Batch(_)) = &target
             && !args.first().is_some_and(|arg| arg.get("webview").is_some())
             && self.context_menu.is_none() && window.is_window_active()
         {
             let input = (self.editor_focus.is_focused(window) && self.editors.active().is_some())
                 || self.focused_input(window).and_then(|id| self.input_box(id)).is_some();
+            // A sidebar or other non-text control can take GPUI focus before
+            // paint releases the old native child. Only text inputs have the
+            // explicit keyboard handoff in release_webview_for_batch_input.
+            let competing = cfg!(target_os = "windows") && !input && window.focused(cx).is_some();
             if (!input || cfg!(target_os = "windows")) && let Some(page) = self.keyboard_webview() {
+                if !batch.permits_clipboard(page.has_keyboard(), window.is_window_active(), competing) {
+                    return Some(Outcome::Ready(Err(crate::commands::missing_webview_error(command))));
+                }
                 #[cfg(target_os = "windows")]
                 if !page.view().belongs_to(window) || page.view().menu_blocks_input() {
                     return Some(Outcome::Ready(Err(crate::commands::missing_webview_error(command))));

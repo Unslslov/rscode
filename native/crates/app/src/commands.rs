@@ -83,11 +83,23 @@ impl Outcome {
 
 pub type Handler = Rc<dyn Fn(&mut Workbench, Vec<Value>, &mut Window, &mut Context<Workbench>) -> Outcome>;
 
+// An extension may pass its menu context back through executeCommand. A view
+// type alone cannot distinguish multiple pages contributed by the same extension.
+const MENU_INVOCATION: &str = "$rscodeWebviewMenuInvocation";
+
+struct MenuInvocation {
+    host: u32,
+    window: gpui::WindowId,
+    view_type: String,
+    owner: WebviewMenuOwner,
+}
+
 /// Registrations of one id stack: the newest runs, and removing it brings back the one under it.
 #[derive(Default)]
 pub struct Commands {
     handlers: BTreeMap<String, Vec<(Registration, Handler)>>,
     next_registration: Registration,
+    menu_invocations: BTreeMap<String, MenuInvocation>,
 }
 
 /// What `registerCommand` returns: disposing it removes that one registration, wherever it sits in its id's stack.
@@ -179,14 +191,58 @@ impl Workbench {
         self.execute_command_with_owner(id, args, None, window, cx)
     }
 
+    pub(crate) fn call_contributed_command(&mut self, id: &str, mut args: Vec<Value>, window: &Window, cx: &mut Context<Self>) -> Outcome {
+        let invocation = self.webview_panels.context_menu_panel.as_ref().and_then(WebviewCommandTarget::menu_owner).and_then(|owner| {
+            let context = args.first_mut()?.as_object_mut()?;
+            let view_type = context.get("webview")?.as_str()?.to_owned();
+            if context.contains_key(MENU_INVOCATION) {
+                return None;
+            }
+            let key = crate::debug::generate_uuid();
+            context.insert(MENU_INVOCATION.into(), json!(key));
+            self.commands.menu_invocations.insert(key.clone(), MenuInvocation {
+                host: self.extension_host_starts, window: window.window_handle().window_id(), view_type, owner: owner.clone(),
+            });
+            Some(key)
+        });
+        let mut call_args = vec![json!(id)];
+        call_args.extend(args);
+        let reply = self.host.call("ExtHostCommands", "$executeContributedCommand", call_args);
+        let Some(key) = invocation else { return Outcome::Pending(reply) };
+        let (sender, receiver) = oneshot::channel();
+        cx.spawn(async move |workbench, cx| {
+            let result = reply.await;
+            let _ = workbench.update(cx, |workbench, _| {
+                workbench.commands.menu_invocations.remove(&key);
+            });
+            if let Ok(result) = result {
+                let _ = sender.send(result);
+            }
+        }).detach();
+        Outcome::Pending(receiver)
+    }
+
     /// JSON can identify a webview command but cannot establish which live page sent it.
     /// Keep that distinction through nested batches without classifying native commands.
-    pub(crate) fn execute_forwarded_command(&mut self, id: &str, args: Vec<Value>, target: Option<WebviewCommandTarget>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+    pub(crate) fn execute_forwarded_command(&mut self, id: &str, mut args: Vec<Value>, target: Option<WebviewCommandTarget>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let target = match target {
             None | Some(WebviewCommandTarget::ForwardedBatch) => {
                 // An envelope's JSON tag cannot grant or deny access for its children.
                 if id == "runCommands" {
                     Some(WebviewCommandTarget::ForwardedBatch)
+                } else if clipboard_command(id).is_some() {
+                    let context = args.first_mut().and_then(Value::as_object_mut);
+                    context.and_then(|arg| {
+                        let tag = arg.get("webview")?;
+                        let invocation = arg.get(MENU_INVOCATION).and_then(Value::as_str).and_then(|key| self.commands.menu_invocations.get(key));
+                        let target = match invocation {
+                            Some(call) if self.is_current_host(call.host) && call.window == window.window_handle().window_id()
+                                && tag.as_str() == Some(call.view_type.as_str()) => WebviewCommandTarget::DeferredPage(call.owner.clone()),
+                            _ => WebviewCommandTarget::Unavailable,
+                        };
+                        arg.remove(MENU_INVOCATION);
+                        Some(target)
+                    })
                 } else {
                     args.first().and_then(|arg| arg.get("webview")).map(|_| WebviewCommandTarget::Unavailable)
                 }

@@ -1071,15 +1071,25 @@ impl Workbench {
     /// shortcut: a custom menu's item (`action-menu-item`) with the focus does not count as the active webview editor's.
     pub(super) fn run_in_webview(&mut self, command: &str, args: &[Value], window: &mut Window, cx: &mut Context<Self>) -> Option<Outcome> {
         let target = self.webview_panels.context_menu_panel.clone();
+        let clipboard = matches!(command, "cut" | "copy" | "paste");
+        // An earlier batch step can deliberately focus the editor. Only an untagged
+        // child follows that selection, and only before waiting for native recovery.
+        if clipboard && matches!(&target, Some(WebviewCommandTarget::Batch(_)))
+            && !args.first().is_some_and(|arg| arg.get("webview").is_some())
+            && self.editor_focus.is_focused(window) && self.editors.active().is_some()
+            && self.context_menu.is_none() && window.is_window_active()
+        {
+            return None;
+        }
         #[cfg(target_os = "windows")]
-        if let Some(WebviewCommandTarget::Batch(owner)) = &target
-            && matches!(command, "cut" | "copy" | "paste")
+        if clipboard && let Some(owner) = target.as_ref().and_then(WebviewCommandTarget::menu_owner)
             && let Some(page) = self.webview_panels.panels.iter().find(|panel| panel.handle == owner.handle)
                 .and_then(|panel| panel.webview.as_ref()).filter(|page| owner.owns(page))
             && let Some(focus) = page.view().wait_for_menu_focus(window)
         {
-            // Suspend only this child. The enclosing runCommands awaits the outcome,
-            // so earlier effects are never replayed and later steps cannot overtake it.
+            // Direct edits and batch children both wait for the disabled host. After
+            // recovery require actual keyboard ownership even for a direct click.
+            let recovered_target = WebviewCommandTarget::Batch(owner.clone());
             let (sender, receiver) = futures::channel::oneshot::channel();
             let command = command.to_owned();
             // A permanent region failure must not block the caller indefinitely.
@@ -1089,7 +1099,7 @@ impl Workbench {
                 use futures::future::{Either, select};
                 let result = match select(focus, Box::pin(timeout)).await {
                     Either::Left((Ok(()), _)) => workbench.update_in(cx, |workbench, window, cx| {
-                        workbench.edit_webview_for_target(&command, &[], target.as_ref(), window, cx)
+                        workbench.edit_webview_for_target(&command, &[], Some(&recovered_target), window, cx)
                     }).ok().flatten(),
                     Either::Left((Err(_), _)) => None,
                     Either::Right((_, waiter)) => {
@@ -1116,10 +1126,14 @@ impl Workbench {
             && matches!(command, "cut" | "copy" | "paste")
         {
             let unavailable = || Some(Outcome::Ready(Err(crate::commands::missing_webview_error(command))));
-            let (WebviewCommandTarget::Page(owner) | WebviewCommandTarget::DeferredPage(owner) | WebviewCommandTarget::Batch(owner)) = target else { return unavailable() };
+            let Some(owner) = target.menu_owner() else { return unavailable() };
             let panels = &self.webview_panels.panels;
             let Some(index) = panels.iter().position(|panel| panel.handle == owner.handle) else { return unavailable() };
             let Some(page) = panels[index].webview.as_ref().filter(|page| owner.owns(page)) else { return unavailable() };
+            #[cfg(target_os = "windows")]
+            if page.view().menu_blocks_input() {
+                return unavailable();
+            }
             if !matches!(target, WebviewCommandTarget::Page(_)) {
                 // Retained pages can still match the instance after a tab or view switch.
                 let panel = &panels[index];

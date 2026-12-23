@@ -25,6 +25,13 @@ pub(crate) enum WebviewCommandTarget {
 }
 
 impl WebviewCommandTarget {
+    pub(crate) fn menu_owner(&self) -> Option<&WebviewMenuOwner> {
+        match self {
+            Self::Page(owner) | Self::DeferredPage(owner) | Self::Batch(owner) => Some(owner),
+            Self::ForwardedBatch | Self::Unavailable => None,
+        }
+    }
+
     pub(crate) fn permits_clipboard(&self, page_focused: bool, active_window: bool, competing_focus: bool) -> bool {
         match self {
             Self::Page(_) => true,

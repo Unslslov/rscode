@@ -154,6 +154,10 @@ impl Host {
         }
     }
 
+    pub(crate) fn menu_blocks_input(&self) -> bool {
+        self.menu_clip.blocked.get()
+    }
+
     pub(crate) fn wait_for_menu_focus(&self, window: &Window) -> Option<futures::channel::oneshot::Receiver<()>> {
         if !self.belongs_to(window) {
             return None;

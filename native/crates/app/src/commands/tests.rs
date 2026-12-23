@@ -271,7 +271,12 @@ fn missing_webview_warning_uses_the_language_pack_and_keeps_its_code() {
 #[test]
 fn clipboard_targets_respect_focus_after_dismissal() {
     use super::WebviewCommandTarget::{Batch, DeferredPage, Page, Unavailable};
+    // Every live menu route must participate in Windows clip recovery.
+    assert!(Page(Default::default()).menu_owner().is_some());
+    assert!(Batch(Default::default()).menu_owner().is_some());
+    assert!(Unavailable.menu_owner().is_none());
     let deferred = DeferredPage(Default::default());
+    assert!(deferred.menu_owner().is_some());
     assert!(deferred.permits_clipboard(false, true, false));
     assert!(!deferred.permits_clipboard(false, true, true));
     assert!(!deferred.permits_clipboard(true, true, true));
@@ -284,6 +289,36 @@ fn clipboard_targets_respect_focus_after_dismissal() {
     assert!(!batch.permits_clipboard(true, true, true));
     assert!(Page(Default::default()).permits_clipboard(false, true, false));
     assert!(!Unavailable.permits_clipboard(true, true, false));
+}
+
+#[gpui::test]
+fn native_menu_batch_can_focus_an_editor_and_copy_its_selection(cx: &mut TestAppContext) {
+    let (workbench, cx, _host) = workbench_with_host(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let outcome = workbench.update_in(cx, |workbench, window, cx| {
+        let doc = crate::editor::TextDocument::untitled(Path::new("Untitled-1"), "editor text", None, &workbench.languages, &workbench.settings.lock().unwrap());
+        workbench.editors.open(doc, false);
+        workbench.commands.register("test.focusEditor", |workbench, _, window, cx| {
+            window.focus(&workbench.editor_focus, cx);
+            workbench.editors.active_mut().unwrap().select_all();
+            Outcome::done()
+        });
+        window.blur(cx);
+        let nested = json!({ "command": "runCommands", "args": { "commands": ["editor.action.clipboardCopyAction"] } });
+        let batch = json!({ "webview": "preview", "commands": ["test.focusEditor", nested] });
+        workbench.execute_command_with_owner("runCommands", vec![batch], Some(Default::default()), window, cx)
+    });
+    cx.run_until_parked();
+    let Outcome::Pending(mut reply) = outcome else { panic!("expected batch") };
+    assert_eq!(reply.try_recv().unwrap(), Some(Ok(Value::Null)));
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("editor text"));
+    workbench.update_in(cx, |workbench, window, cx| {
+        let target = super::WebviewCommandTarget::Batch(Default::default());
+        let args = vec![json!({ "webview": "preview" })];
+        let tagged = workbench.execute_command_for_target("editor.action.clipboardCutAction", args, Some(target), window, cx);
+        assert!(matches!(tagged, Outcome::Ready(Err(error)) if error["code"] == "NoWebviewMenuTarget"));
+    });
 }
 
 #[gpui::test]

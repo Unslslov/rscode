@@ -162,6 +162,19 @@ impl Host {
         }
     }
 
+    /// Dismissal returned the focus to GPUI. Clear the menu's clip anyway, so the menu's
+    /// edit reaches the page, and let that edit wait if Windows refuses the clear.
+    pub(crate) fn clear_menu_after_dismissal(&self, window: &Window) {
+        if !self.belongs_to(window) {
+            return;
+        }
+        self.clip_menus(window, &[]);
+        if self.menu_clip.blocked.get() {
+            self.clip_menus(window, &[]);
+        }
+        self.menu_clip.await_recovery();
+    }
+
     /// A content refresh replaced the document in this host.
     pub(crate) fn document_replaced(&self) {
         self.menu_clip.document_replaced();
@@ -171,7 +184,9 @@ impl Host {
         self.menu_clip.blocked.get()
     }
 
-    pub(crate) fn wait_for_menu_focus(&self, window: &Window) -> Option<futures::channel::oneshot::Receiver<()>> {
+    /// Resolves `true` once the menu's focus return moved the keyboard into the page, and
+    /// `false` once a dismissal that kept the GPUI focus recovered the clip.
+    pub(crate) fn wait_for_menu_focus(&self, window: &Window) -> Option<futures::channel::oneshot::Receiver<bool>> {
         if !self.belongs_to(window) {
             return None;
         }
@@ -179,6 +194,7 @@ impl Host {
     }
 
     pub(crate) fn restore_pending_focus(&self, window: &Window, cx: &gpui::App) {
+        self.menu_clip.release_recovered();
         if self.menu_clip.pending_focus.get().is_none() {
             return;
         }
@@ -594,7 +610,9 @@ struct MenuClip {
     pending_focus: Cell<Option<HWND>>,
     /// The pending focus is the menu's return rather than an explicit panel focus request.
     menu_return: Cell<bool>,
-    focus_waiters: RefCell<Vec<futures::channel::oneshot::Sender<()>>>,
+    /// A dismissal kept the GPUI focus while the clip clear failed: waiters need recovery only.
+    awaiting_recovery: Cell<bool>,
+    focus_waiters: RefCell<Vec<futures::channel::oneshot::Sender<bool>>>,
     delayed_retry: Cell<bool>,
     region: RefCell<Option<(RECT, Vec<RECT>)>>,
 }
@@ -604,8 +622,10 @@ impl MenuClip {
         current == parent || self.pending_focus.get() == Some(current)
     }
 
-    fn wait_for_focus(&self) -> Option<futures::channel::oneshot::Receiver<()>> {
-        self.pending_focus.get()?;
+    fn wait_for_focus(&self) -> Option<futures::channel::oneshot::Receiver<bool>> {
+        if self.pending_focus.get().is_none() && !self.awaiting_recovery.get() {
+            return None;
+        }
         let (sender, receiver) = futures::channel::oneshot::channel();
         let mut waiters = self.focus_waiters.borrow_mut();
         waiters.retain(|waiter| !waiter.is_canceled());
@@ -616,13 +636,30 @@ impl MenuClip {
     fn cancel_focus(&self) {
         self.pending_focus.set(None);
         self.menu_return.set(false);
+        self.awaiting_recovery.set(false);
         self.focus_waiters.borrow_mut().clear();
+    }
+
+    /// Only a still blocked host without a native focus request owes its menu edits a recovery.
+    fn await_recovery(&self) {
+        if self.pending_focus.get().is_none() {
+            self.awaiting_recovery.set(self.blocked.get());
+        }
+    }
+
+    fn release_recovered(&self) {
+        if self.awaiting_recovery.get() && !self.blocked.get() {
+            self.awaiting_recovery.set(false);
+            for waiter in self.focus_waiters.take() {
+                let _ = waiter.send(false);
+            }
+        }
     }
 
     /// Waiting menu edits and the menu's focus return were the previous document's, so the
     /// replacement receives neither. An explicit request to focus the panel still applies.
     fn document_replaced(&self) {
-        if self.menu_return.get() {
+        if self.menu_return.get() || self.awaiting_recovery.get() {
             self.cancel_focus();
         } else {
             self.focus_waiters.borrow_mut().clear();
@@ -634,7 +671,7 @@ impl MenuClip {
             let waiting = self.focus_waiters.take();
             move_focus();
             for waiter in waiting {
-                let _ = waiter.send(());
+                let _ = waiter.send(true);
             }
         }
     }
@@ -709,6 +746,34 @@ fn a_sibling_focused_before_the_request_does_not_cancel_it() {
 }
 
 #[test]
+fn a_gpui_focus_dismissal_lets_menu_edits_wait_for_clip_recovery_without_moving_focus() {
+    let clip = MenuClip::default();
+    // The clear succeeded at dismissal: the edit runs at once.
+    clip.await_recovery();
+    assert!(clip.wait_for_focus().is_none());
+
+    // Windows refused the clear: the edit waits for recovery, not for a focus return.
+    clip.blocked.set(true);
+    clip.await_recovery();
+    let mut waiter = clip.wait_for_focus().expect("the menu edit waits for the clip");
+    clip.release_recovered();
+    assert_eq!(waiter.try_recv().unwrap(), None, "still blocked");
+    clip.blocked.set(false);
+    clip.restore_focus(true, || panic!("GPUI kept the focus"));
+    clip.release_recovered();
+    assert_eq!(waiter.try_recv().unwrap(), Some(false), "recovered without a native focus return");
+    assert!(clip.wait_for_focus().is_none());
+
+    // A new menu or a refreshed document drops the waiting edit.
+    clip.blocked.set(true);
+    clip.await_recovery();
+    let mut waiter = clip.wait_for_focus().unwrap();
+    clip.document_replaced();
+    assert!(waiter.try_recv().is_err());
+    assert!(!clip.awaiting_recovery.get());
+}
+
+#[test]
 fn a_content_refresh_drops_the_menu_return_but_keeps_an_explicit_panel_focus() {
     let clip = MenuClip::default();
     clip.blocked.set(true);
@@ -746,7 +811,7 @@ fn clipboard_waits_for_menu_recovery_and_cancels_on_replacement() {
     assert_eq!(child.try_recv().unwrap(), None);
     clip.blocked.set(false);
     clip.restore_focus(true, || assert_eq!(child.try_recv().unwrap(), None));
-    assert_eq!(child.try_recv().unwrap(), Some(()));
+    assert_eq!(child.try_recv().unwrap(), Some(true));
     clip.restore_focus(true, || panic!("already restored"));
 
     clip.pending_focus.set(Some(HWND::default()));
@@ -773,7 +838,7 @@ fn clipboard_timeout_does_not_cancel_focus_or_a_later_waiter() {
     let restored = Cell::new(false);
     clip.restore_focus(true, || restored.set(true));
     assert!(restored.get());
-    assert_eq!(later.try_recv().unwrap(), Some(()));
+    assert_eq!(later.try_recv().unwrap(), Some(true));
     clip.restore_focus(true, || panic!("duplicate focus return"));
 }
 

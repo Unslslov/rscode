@@ -376,6 +376,8 @@ impl Workbench {
             self.webview_context_menu_hidden(owner);
         }
         // The appearance panel's icon search takes the focus inside the menu.
+        #[cfg(target_os = "windows")]
+        let mut native_return = false;
         if menu.focus.contains_focused(window, cx) {
             match &menu.focus_to_return {
                 Some(focus) => window.focus(focus, cx),
@@ -384,9 +386,16 @@ impl Workbench {
                     #[cfg(target_os = "windows")]
                     if window.is_window_active() && let Some(owner) = &menu.webview_to_return {
                         self.restore_webview_menu_focus(owner, window);
+                        native_return = true;
                     }
                 }
             }
+        }
+        // Without a native focus return nothing clears the page's clip before the menu's
+        // action runs, and a disabled host would refuse that action's edit.
+        #[cfg(target_os = "windows")]
+        if !native_return && let Some(owner) = menu.webview_panel.as_ref().or(menu.webview_to_return.as_ref()) {
+            self.clear_webview_menu_clip(owner, window);
         }
         if menu.menubar {
             self.menubar_menu_hidden(window, cx);

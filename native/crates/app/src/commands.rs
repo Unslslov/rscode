@@ -252,8 +252,16 @@ impl Workbench {
             }).ok().flatten();
             if let Ok(result) = result {
                 // A callback that rethrows a nested refusal must still stop enclosing batches.
+                // The callback may also have failed for its own reason: keep its message.
                 let result = match (result, refused) {
-                    (Err(error), Some(refusal)) if !is_menu_refusal(&error) => Err(refusal),
+                    (Err(error), Some(mut refusal)) if !is_menu_refusal(&error) => {
+                        for field in ["message", "stack"] {
+                            if let Some(value) = error.get(field) {
+                                refusal[field] = value.clone();
+                            }
+                        }
+                        Err(refusal)
+                    }
                     (result, _) => result,
                 };
                 let _ = sender.send(result);

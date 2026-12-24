@@ -388,6 +388,41 @@ fn a_rethrown_nested_refusal_stops_enclosing_batches_through_the_host(cx: &mut T
 }
 
 #[gpui::test]
+fn a_callback_failing_after_a_caught_refusal_keeps_its_message_and_stops_the_batch(cx: &mut TestAppContext) {
+    let (workbench, cx, host) = workbench_with_host(cx);
+    let id = "test.copyThenSave";
+    let copy = "editor.action.clipboardCopyAction";
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let outcome = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.answer_host_request("MainThreadCommands", "$registerCommand", &[json!(id)], window, cx).unwrap();
+        let recorded = calls.clone();
+        workbench.commands.register("after", move |_, _, _, _| {
+            recorded.borrow_mut().push("after");
+            Outcome::done()
+        });
+        let batch = json!({ "commands": [{ "command": id, "args": { "webview": "preview" } }, "after"] });
+        workbench.execute_command_with_owner("runCommands", vec![batch], Some(Default::default()), window, cx)
+    });
+    cx.run_until_parked();
+    let message = host.try_iter().find(|call| call.method == "$executeContributedCommand").expect("the contributed callback runs");
+    let nested = workbench.update_in(cx, |workbench, window, cx| workbench.execute_forwarded_command(copy, vec![message.args[1].clone()], None, window, cx));
+    cx.run_until_parked();
+    let refusal = match nested {
+        Outcome::Ready(result) => result,
+        Outcome::Pending(mut pending) => pending.try_recv().unwrap().expect("Copy settles"),
+    };
+    assert_eq!(refusal, Err(super::missing_webview_error("copy")));
+    // The callback catches the refusal, then fails to save for its own reason.
+    message.reply.unwrap().send(Err(super::error_value("Failed to save 'notes.txt'"))).unwrap();
+    cx.run_until_parked();
+    let Outcome::Pending(mut reply) = outcome else { panic!("expected batch") };
+    let error = reply.try_recv().unwrap().expect("the batch settles").expect_err("the batch fails");
+    assert_eq!(error["code"], "NoWebviewMenuTarget");
+    assert_eq!(error["message"], "Failed to save 'notes.txt'");
+    assert!(calls.borrow().is_empty(), "a later step must not consume the old clipboard");
+}
+
+#[gpui::test]
 fn contributed_menu_context_is_valid_only_during_its_host_call(cx: &mut TestAppContext) {
     let (workbench, cx, host) = workbench_with_host(cx);
     let id = "test.forwardMenu";

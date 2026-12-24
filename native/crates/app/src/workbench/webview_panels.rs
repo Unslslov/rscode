@@ -1134,9 +1134,11 @@ impl Workbench {
                 .and_then(|panel| panel.webview.as_ref()).filter(|page| owner.owns(page))
             && let Some(focus) = page.view().wait_for_menu_focus(window)
         {
-            // Direct edits and batch children both wait for the disabled host. After
-            // recovery require actual keyboard ownership even for a direct click.
-            let recovered_target = WebviewCommandTarget::Batch(owner.clone());
+            // Direct edits and batch children both wait for the disabled host. After a native
+            // focus return require actual keyboard ownership even for a direct click. A
+            // dismissal that kept the GPUI focus recovers the clip only: keep the menu's target.
+            let returned_target = WebviewCommandTarget::Batch(owner.clone());
+            let menu_target = target.clone();
             let (sender, receiver) = futures::channel::oneshot::channel();
             let command = command.to_owned();
             // A permanent region failure must not block the caller indefinitely.
@@ -1145,11 +1147,12 @@ impl Workbench {
             cx.spawn_in(window, async move |workbench, cx| {
                 use futures::future::{Either, select};
                 let result = match select(focus, Box::pin(timeout)).await {
-                    Either::Left((Ok(()), _)) => workbench.update_in(cx, |workbench, window, cx| {
+                    Either::Left((Ok(returned), _)) => workbench.update_in(cx, |workbench, window, cx| {
                         if !clipboard_still_current(sequence, webview::clipboard_sequence()) {
                             return None;
                         }
-                        workbench.edit_webview_for_target(&command, &[], Some(&recovered_target), window, cx)
+                        let target = if returned { Some(&returned_target) } else { menu_target.as_ref() };
+                        workbench.edit_webview_for_target(&command, &[], target, window, cx)
                     }).ok().flatten(),
                     // Dropping this receiver expires only this edit. The host still
                     // owes the window a focus return and may have other waiters.
@@ -1242,6 +1245,14 @@ impl Workbench {
         let Some(panel) = self.webview_menu_return_panel(owner) else { return };
         if let Some(webview) = &panel.webview && owner.owns(webview) && self.prepare_panel_focus(webview, window, true) {
             webview.take_keyboard();
+        }
+    }
+
+    /// The dismissal kept the GPUI focus, so no native focus return clears the page's clip.
+    #[cfg(target_os = "windows")]
+    pub(super) fn clear_webview_menu_clip(&self, owner: &WebviewMenuOwner, window: &Window) {
+        if let Some(webview) = self.webview_menu_return_panel(owner).and_then(|panel| panel.webview.as_ref()).filter(|webview| owner.owns(webview)) {
+            webview.view().clear_menu_after_dismissal(window);
         }
     }
 

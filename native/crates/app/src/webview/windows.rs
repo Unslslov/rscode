@@ -288,7 +288,7 @@ impl Native {
 
     /// Gives the keyboard back to GPUI's window.
     pub(super) fn release_keyboard(&self) {
-        self.host.menu_clip.cancel_focus();
+        self.host.menu_clip.keyboard_released();
         if self.has_keyboard() {
             // SAFETY: GPUI's window, alive while its webviews are.
             let _ = unsafe { SetFocus(Some(self.parent)) };
@@ -640,6 +640,14 @@ impl MenuClip {
         self.focus_waiters.borrow_mut().clear();
     }
 
+    /// A routine keyboard release cancels a native focus return. An edit waiting only for the
+    /// clip after a GPUI focus dismissal moves no focus, so it keeps waiting.
+    fn keyboard_released(&self) {
+        if !self.awaiting_recovery.get() {
+            self.cancel_focus();
+        }
+    }
+
     /// Only a still blocked host without a native focus request owes its menu edits a recovery.
     fn await_recovery(&self) {
         if self.pending_focus.get().is_none() {
@@ -743,6 +751,27 @@ fn a_sibling_focused_before_the_request_does_not_cancel_it() {
     assert!(clip.focus_unchanged(sibling, parent));
     assert!(clip.focus_unchanged(parent, parent));
     assert!(!clip.focus_unchanged(other, parent));
+}
+
+#[test]
+fn a_render_time_keyboard_release_keeps_a_recovery_only_edit() {
+    let clip = MenuClip::default();
+    clip.blocked.set(true);
+    clip.await_recovery();
+    let mut waiter = clip.wait_for_focus().unwrap();
+    // update_webview_panels releases the keyboard of pages GPUI keeps the focus from.
+    clip.keyboard_released();
+    clip.blocked.set(false);
+    clip.release_recovered();
+    assert_eq!(waiter.try_recv().unwrap(), Some(false), "the edit still runs after recovery");
+
+    // A native focus return is still cancelled by the release.
+    clip.blocked.set(true);
+    clip.pending_focus.set(Some(HWND::default()));
+    let mut waiter = clip.wait_for_focus().unwrap();
+    clip.keyboard_released();
+    assert!(waiter.try_recv().is_err());
+    assert!(clip.pending_focus.get().is_none());
 }
 
 #[test]

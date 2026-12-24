@@ -374,8 +374,10 @@ impl Workbench {
                     };
                     if let Err(error) = result {
                         // A later step may consume the previous clipboard contents. Stop
-                        // every enclosing batch and report the failure once at the caller.
-                        if (id == "runCommands" || clipboard_command(&id).is_some()) && error["code"] == "NoWebviewMenuTarget" {
+                        // every enclosing batch and report the failure once at the caller,
+                        // whichever child refused: a contributed command can rethrow it
+                        // after a nested executeCommand, or after recovery expired.
+                        if error["code"] == "NoWebviewMenuTarget" {
                             let _ = sender.send(Err(error));
                             return;
                         }

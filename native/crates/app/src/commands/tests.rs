@@ -180,6 +180,30 @@ fn refused_copy_stops_nested_and_outer_clipboard_consumers(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn a_contributed_command_refusing_its_clipboard_edit_stops_every_enclosing_batch(cx: &mut TestAppContext) {
+    let (workbench, cx, _host) = workbench_with_host(cx);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let outcome = workbench.update_in(cx, |workbench, window, cx| {
+        for id in ["first", "middle", "last"] {
+            let recorded = calls.clone();
+            workbench.commands.register(id, move |_, _, _, _| {
+                recorded.borrow_mut().push(id);
+                Outcome::done()
+            });
+        }
+        // An extension command whose nested Copy expired during menu recovery rethrows the refusal.
+        workbench.commands.register("ext.copyFromMenu", |_, _, _, _| Outcome::Ready(Err(super::missing_webview_error("copy"))));
+        let nested = json!({ "command": "runCommands", "args": { "commands": ["ext.copyFromMenu", "middle"] } });
+        let batch = json!({ "commands": ["first", nested, "last"] });
+        workbench.execute_command_with_owner("runCommands", vec![batch], Some(Default::default()), window, cx)
+    });
+    cx.run_until_parked();
+    let Outcome::Pending(mut reply) = outcome else { panic!("expected batch") };
+    assert_eq!(reply.try_recv().unwrap(), Some(Err(super::missing_webview_error("copy"))));
+    assert_eq!(*calls.borrow(), ["first"]);
+}
+
+#[gpui::test]
 fn forwarded_envelope_tags_leave_untagged_clipboard_children_on_the_focused_target(cx: &mut TestAppContext) {
     let (workbench, cx, _host) = workbench_with_host(cx);
     let calls = Rc::new(RefCell::new(Vec::new()));
@@ -312,16 +336,20 @@ fn sidebar_focus_without_a_page_stops_an_untagged_menu_cut(cx: &mut TestAppConte
     let (workbench, cx, _host) = workbench_with_host(cx);
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
+    // Without a folder the Explorer's focus target is not its tree: learn it first.
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.view.explorer", vec![], window, cx)));
+    cx.run_until_parked();
+    let side_bar = cx.update(|window, cx| window.focused(cx)).expect("the Explorer takes the focus");
     let outcome = workbench.update_in(cx, |workbench, window, cx| {
-        drop(workbench.execute_command("workbench.view.explorer", vec![], window, cx));
         window.blur(cx);
-        let batch = json!({ "commands": ["workbench.action.focusSideBar", "editor.action.clipboardCutAction"] });
+        // The side bar takes the focus inside the batch, so the GPUI handoff runs before Cut.
+        let batch = json!({ "commands": ["workbench.view.explorer", "editor.action.clipboardCutAction"] });
         workbench.execute_command_with_owner("runCommands", vec![batch], Some(Default::default()), window, cx)
     });
     cx.run_until_parked();
     let Outcome::Pending(mut reply) = outcome else { panic!("expected batch") };
     assert_eq!(reply.try_recv().unwrap(), Some(Err(super::missing_webview_error("cut"))));
-    workbench.update_in(cx, |workbench, window, _| assert!(workbench.explorer.focus.is_focused(window)));
+    cx.update(|window, _| assert!(side_bar.is_focused(window), "the refused Cut must leave the side bar focused"));
 }
 
 #[gpui::test]

@@ -1337,6 +1337,10 @@ impl WebviewPanel {
         // A content message replaces the inner document without replacing the native host.
         self.document_generation = self.document_generation.wrapping_add(1);
         let Some(webview) = &mut self.webview else { return };
+        // The pending menu focus return was the previous document's. Waiting
+        // clipboard edits then fail instead of reaching the replacement.
+        #[cfg(target_os = "windows")]
+        webview.view().cancel_menu_focus();
         let allow_scripts = self.content_options["enableScripts"] == true;
         let allow_forms = self.content_options["enableForms"].as_bool().unwrap_or(allow_scripts);
         webview.send(

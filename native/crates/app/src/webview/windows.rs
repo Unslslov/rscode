@@ -159,6 +159,12 @@ impl Host {
         }
     }
 
+    /// The focus return belongs to the document that opened the menu. A content
+    /// refresh in this host must not deliver it, or its waiters, to the replacement.
+    pub(crate) fn cancel_menu_focus(&self) {
+        self.menu_clip.cancel_focus();
+    }
+
     pub(crate) fn menu_blocks_input(&self) -> bool {
         self.menu_clip.blocked.get()
     }

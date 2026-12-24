@@ -112,6 +112,13 @@ struct MenuInvocation {
     window: gpui::WindowId,
     view_type: String,
     target: WebviewCommandTarget,
+    /// The host serializes a rethrown callback error as a `CommandError` with only a message
+    /// (extHostCommands.ts `_executeContributedCommand`), dropping the refusal's code.
+    refused: Option<Value>,
+}
+
+fn is_menu_refusal(error: &Value) -> bool {
+    error["code"] == "NoWebviewMenuTarget"
 }
 
 /// Registrations of one id stack: the newest runs, and removing it brings back the one under it.
@@ -139,6 +146,13 @@ pub fn is_position(value: &Value) -> bool {
 }
 
 impl Commands {
+    /// The first refusal is the one a later clipboard step would have depended on.
+    fn record_menu_refusal(&mut self, key: &str, error: &Value) {
+        if let Some(call) = self.menu_invocations.get_mut(key) {
+            call.refused.get_or_insert_with(|| error.clone());
+        }
+    }
+
     pub fn register(&mut self, id: impl Into<String>, handler: impl Fn(&mut Workbench, Vec<Value>, &mut Window, &mut Context<Workbench>) -> Outcome + 'static) -> Registration {
         self.next_registration += 1;
         self.handlers.entry(id.into()).or_default().push((self.next_registration, Rc::new(handler)));
@@ -222,7 +236,7 @@ impl Workbench {
             let key = crate::debug::generate_uuid();
             context.insert(MENU_INVOCATION.into(), json!(key));
             self.commands.menu_invocations.insert(key.clone(), MenuInvocation {
-                host: self.extension_host_starts, window: window.window_handle().window_id(), view_type, target: target.clone().deferred(),
+                host: self.extension_host_starts, window: window.window_handle().window_id(), view_type, target: target.clone().deferred(), refused: None,
             });
             Some(key)
         });
@@ -233,10 +247,15 @@ impl Workbench {
         let (sender, receiver) = oneshot::channel();
         cx.spawn(async move |workbench, cx| {
             let result = reply.await;
-            let _ = workbench.update(cx, |workbench, _| {
-                workbench.commands.menu_invocations.remove(&key);
-            });
+            let refused = workbench.update(cx, |workbench, _| {
+                workbench.commands.menu_invocations.remove(&key).and_then(|call| call.refused)
+            }).ok().flatten();
             if let Ok(result) = result {
+                // A callback that rethrows a nested refusal must still stop enclosing batches.
+                let result = match (result, refused) {
+                    (Err(error), Some(refusal)) if !is_menu_refusal(&error) => Err(refusal),
+                    (result, _) => result,
+                };
                 let _ = sender.send(result);
             }
         }).detach();
@@ -246,6 +265,7 @@ impl Workbench {
     /// JSON can identify a webview command but cannot establish which live page sent it.
     /// Keep that distinction through nested batches without classifying native commands.
     pub(crate) fn execute_forwarded_command(&mut self, id: &str, mut args: Vec<Value>, target: Option<WebviewCommandTarget>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        let mut invocation_key = None;
         let target = match target {
             None | Some(WebviewCommandTarget::ForwardedBatch) => {
                 // An envelope's JSON tag cannot grant or deny access for its children.
@@ -255,7 +275,9 @@ impl Workbench {
                     let context = args.first_mut().and_then(Value::as_object_mut);
                     context.and_then(|arg| {
                         let tag = arg.get("webview")?;
-                        let invocation = arg.get(MENU_INVOCATION).and_then(Value::as_str).and_then(|key| self.commands.menu_invocations.get(key));
+                        let key = arg.get(MENU_INVOCATION).and_then(Value::as_str).filter(|key| self.commands.menu_invocations.contains_key(*key));
+                        invocation_key = key.map(str::to_owned);
+                        let invocation = key.and_then(|key| self.commands.menu_invocations.get(key));
                         let target = match invocation {
                             Some(call) if self.is_current_host(call.host) && call.window == window.window_handle().window_id()
                                 && tag.as_str() == Some(call.view_type.as_str()) => call.target.clone(),
@@ -272,7 +294,26 @@ impl Workbench {
         };
         // Only the built-in webview route needs a live owner. Activation may
         // supply an override that does not use the workbench selection at all.
-        self.execute_command_for_target(id, args, target, window, cx)
+        let outcome = self.execute_command_for_target(id, args, target, window, cx);
+        let Some(key) = invocation_key else { return outcome };
+        match outcome {
+            Outcome::Ready(Err(error)) if is_menu_refusal(&error) => {
+                self.commands.record_menu_refusal(&key, &error);
+                Outcome::Ready(Err(error))
+            }
+            Outcome::Pending(reply) => {
+                let (sender, receiver) = oneshot::channel();
+                cx.spawn(async move |workbench, cx| {
+                    let Ok(result) = reply.await else { return };
+                    if let Err(error) = &result && is_menu_refusal(error) {
+                        let _ = workbench.update(cx, |workbench, _| workbench.commands.record_menu_refusal(&key, error));
+                    }
+                    let _ = sender.send(result);
+                }).detach();
+                Outcome::Pending(receiver)
+            }
+            outcome => outcome,
+        }
     }
 
     pub(crate) fn execute_command_with_owner(&mut self, id: &str, args: Vec<Value>, owner: Option<WebviewMenuOwner>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {

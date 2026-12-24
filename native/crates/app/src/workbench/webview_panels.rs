@@ -861,13 +861,13 @@ impl Workbench {
 
     /// Only the latest focus request in a window may survive a failed native menu clear.
     #[cfg(target_os = "windows")]
-    fn prepare_panel_focus(&self, webview: &Webview, window: &Window) -> bool {
+    fn prepare_panel_focus(&self, webview: &Webview, window: &Window, menu_return: bool) -> bool {
         let target = webview.view();
         if !target.belongs_to(window) {
             return false;
         }
         self.cancel_pending_panel_focus(&target);
-        target.clear_menu_for_focus(window)
+        target.clear_menu_for_focus(window, menu_return)
     }
 
     #[cfg(target_os = "windows")]
@@ -885,7 +885,7 @@ impl Workbench {
         // A menubar command can focus a panel before the first paint after dismissal.
         #[cfg(target_os = "windows")]
         if self.context_menu.is_none() && let Some(webview) = self.webview_panels.panels.iter().find(|panel| panel.handle == handle).and_then(|panel| panel.webview.as_ref())
-            && !self.prepare_panel_focus(webview, window) {
+            && !self.prepare_panel_focus(webview, window, false) {
             if webview.view().belongs_to(window) {
                 window.blur(cx);
                 cx.notify();
@@ -1239,10 +1239,16 @@ impl Workbench {
     /// waiting for the next layout. Keep the handle for a pending menu command in run_in_webview.
     #[cfg(target_os = "windows")]
     pub(super) fn restore_webview_menu_focus(&self, owner: &WebviewMenuOwner, window: &Window) {
-        let Some(panel) = self.webview_panels.panels.iter().find(|panel| panel.handle == owner.handle && !panel.covered) else { return };
-        if let Some(webview) = &panel.webview && owner.owns(webview) && self.prepare_panel_focus(webview, window) {
+        let Some(panel) = self.webview_menu_return_panel(owner) else { return };
+        if let Some(webview) = &panel.webview && owner.owns(webview) && self.prepare_panel_focus(webview, window, true) {
             webview.take_keyboard();
         }
+    }
+
+    /// A content refresh while the menu was open replaced the document that opened it.
+    #[cfg(target_os = "windows")]
+    fn webview_menu_return_panel(&self, owner: &WebviewMenuOwner) -> Option<&WebviewPanel> {
+        self.webview_panels.panels.iter().find(|panel| owner.matches_document(panel) && !panel.covered)
     }
 
     /// Replacing the menu skips hide_context_menu. Notify the old page once, without moving focus.
@@ -1337,10 +1343,10 @@ impl WebviewPanel {
         // A content message replaces the inner document without replacing the native host.
         self.document_generation = self.document_generation.wrapping_add(1);
         let Some(webview) = &mut self.webview else { return };
-        // The pending menu focus return was the previous document's. Waiting
-        // clipboard edits then fail instead of reaching the replacement.
+        // The pending menu focus return and waiting clipboard edits were the previous
+        // document's. An explicit focus request for the panel survives the refresh.
         #[cfg(target_os = "windows")]
-        webview.view().cancel_menu_focus();
+        webview.view().document_replaced();
         let allow_scripts = self.content_options["enableScripts"] == true;
         let allow_forms = self.content_options["enableForms"].as_bool().unwrap_or(allow_scripts);
         webview.send(
@@ -1719,6 +1725,15 @@ mod tests {
             normalize_webview_menu_focus(true, window, cx);
         });
         assert_eq!(right_click(json!({}), cx).0, ["Cut", "Copy", "Paste"]);
+        #[cfg(target_os = "windows")]
+        workbench.update_in(cx, |workbench, _, _| {
+            // Dismissal returns the keyboard only to the document that opened the menu.
+            let menu = workbench.context_menu.as_ref().unwrap();
+            let owner = menu.webview_panel.clone().or_else(|| menu.webview_to_return.clone()).unwrap();
+            assert!(workbench.webview_menu_return_panel(&owner).is_some(), "an ordinary dismissal keeps its focus return");
+            workbench.webview_panel_mut("h1").unwrap().update_content();
+            assert!(workbench.webview_menu_return_panel(&owner).is_none(), "a refresh while the menu is open drops it");
+        });
         #[cfg(target_os = "windows")]
         workbench.update_in(cx, |workbench, window, cx| {
             let menu = workbench.context_menu.as_ref().unwrap();

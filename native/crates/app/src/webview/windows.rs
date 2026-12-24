@@ -137,7 +137,9 @@ impl Host {
 
     /// A menu command can request focus before the next paint. Retry a transient clear
     /// immediately rather than moving focus into a disabled child.
-    pub(crate) fn clear_menu_for_focus(&self, window: &Window) -> bool {
+    /// `menu_return` marks the menu's own focus return, which belongs to the document that
+    /// opened the menu. An explicit panel focus request belongs to the panel.
+    pub(crate) fn clear_menu_for_focus(&self, window: &Window, menu_return: bool) -> bool {
         if !self.belongs_to(window) {
             return false;
         }
@@ -150,6 +152,7 @@ impl Host {
         let blocked = self.menu_clip.blocked.get();
         self.menu_clip.cancel_focus();
         self.menu_clip.pending_focus.set(blocked.then_some(previous));
+        self.menu_clip.menu_return.set(blocked && menu_return);
         !blocked
     }
 
@@ -159,10 +162,9 @@ impl Host {
         }
     }
 
-    /// The focus return belongs to the document that opened the menu. A content
-    /// refresh in this host must not deliver it, or its waiters, to the replacement.
-    pub(crate) fn cancel_menu_focus(&self) {
-        self.menu_clip.cancel_focus();
+    /// A content refresh replaced the document in this host.
+    pub(crate) fn document_replaced(&self) {
+        self.menu_clip.document_replaced();
     }
 
     pub(crate) fn menu_blocks_input(&self) -> bool {
@@ -590,6 +592,8 @@ struct MenuClip {
     failed_clear: Cell<bool>,
     /// Owned by this native host only. A replacement starts without a focus request.
     pending_focus: Cell<Option<HWND>>,
+    /// The pending focus is the menu's return rather than an explicit panel focus request.
+    menu_return: Cell<bool>,
     focus_waiters: RefCell<Vec<futures::channel::oneshot::Sender<()>>>,
     delayed_retry: Cell<bool>,
     region: RefCell<Option<(RECT, Vec<RECT>)>>,
@@ -611,7 +615,18 @@ impl MenuClip {
 
     fn cancel_focus(&self) {
         self.pending_focus.set(None);
+        self.menu_return.set(false);
         self.focus_waiters.borrow_mut().clear();
+    }
+
+    /// Waiting menu edits and the menu's focus return were the previous document's, so the
+    /// replacement receives neither. An explicit request to focus the panel still applies.
+    fn document_replaced(&self) {
+        if self.menu_return.get() {
+            self.cancel_focus();
+        } else {
+            self.focus_waiters.borrow_mut().clear();
+        }
     }
 
     fn restore_focus(&self, eligible: bool, move_focus: impl FnOnce()) {
@@ -628,7 +643,11 @@ impl MenuClip {
         if !eligible {
             self.cancel_focus();
         }
-        !self.blocked.get() && self.pending_focus.take().is_some()
+        let restore = !self.blocked.get() && self.pending_focus.take().is_some();
+        if restore {
+            self.menu_return.set(false);
+        }
+        restore
     }
 
     /// At most one timer is outstanding. Release its slot before the next paint so
@@ -687,6 +706,31 @@ fn a_sibling_focused_before_the_request_does_not_cancel_it() {
     assert!(clip.focus_unchanged(sibling, parent));
     assert!(clip.focus_unchanged(parent, parent));
     assert!(!clip.focus_unchanged(other, parent));
+}
+
+#[test]
+fn a_content_refresh_drops_the_menu_return_but_keeps_an_explicit_panel_focus() {
+    let clip = MenuClip::default();
+    clip.blocked.set(true);
+    // The menu's return: the refreshed document must not receive it after recovery.
+    clip.pending_focus.set(Some(HWND::default()));
+    clip.menu_return.set(true);
+    let mut waiter = clip.wait_for_focus().unwrap();
+    clip.document_replaced();
+    assert!(waiter.try_recv().is_err(), "a waiting menu edit is cancelled");
+    clip.blocked.set(false);
+    clip.restore_focus(true, || panic!("the old document's menu return reached the replacement"));
+
+    // An explicit request to focus the panel survives. Only the old document's edit is cancelled.
+    clip.blocked.set(true);
+    clip.pending_focus.set(Some(HWND::default()));
+    let mut waiter = clip.wait_for_focus().unwrap();
+    clip.document_replaced();
+    assert!(waiter.try_recv().is_err());
+    clip.blocked.set(false);
+    let restored = Cell::new(false);
+    clip.restore_focus(true, || restored.set(true));
+    assert!(restored.get(), "the explicit panel focus is restored after recovery");
 }
 
 #[test]

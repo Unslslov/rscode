@@ -193,6 +193,11 @@ impl Host {
         self.menu_clip.wait_for_focus()
     }
 
+    /// A native focus return into the page is pending, not only a clip recovery.
+    pub(crate) fn native_menu_focus_pending(&self) -> bool {
+        self.menu_clip.pending_focus.get().is_some()
+    }
+
     pub(crate) fn restore_pending_focus(&self, window: &Window, cx: &gpui::App) {
         self.menu_clip.release_recovered();
         if self.menu_clip.pending_focus.get().is_none() {

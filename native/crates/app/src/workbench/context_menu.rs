@@ -381,13 +381,13 @@ impl Workbench {
         #[cfg(target_os = "windows")]
         let menu_page = menu.webview_panel.as_ref().or(menu.webview_to_return.as_ref());
         #[cfg(target_os = "windows")]
-        self.note_webview_menu_gpui_return(None, None);
+        self.note_webview_menu_gpui_return(None, None, window);
         if menu.focus.contains_focused(window, cx) {
             match &menu.focus_to_return {
                 Some(focus) => {
                     window.focus(focus, cx);
                     #[cfg(target_os = "windows")]
-                    self.note_webview_menu_gpui_return(menu_page, Some(focus));
+                    self.note_webview_menu_gpui_return(menu_page, Some(focus), window);
                 }
                 None => {
                     window.blur(cx);

@@ -332,7 +332,7 @@ fn sidebar_handoff_precedes_a_later_native_click() {
 
 #[cfg(target_os = "windows")]
 #[gpui::test]
-fn sidebar_focus_without_a_page_stops_an_untagged_menu_cut(cx: &mut TestAppContext) {
+fn sidebar_focus_without_a_page_leaves_untagged_menu_clipboard_children_to_the_workbench(cx: &mut TestAppContext) {
     let (workbench, cx, _host) = workbench_with_host(cx);
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
@@ -340,16 +340,20 @@ fn sidebar_focus_without_a_page_stops_an_untagged_menu_cut(cx: &mut TestAppConte
     workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.view.explorer", vec![], window, cx)));
     cx.run_until_parked();
     let side_bar = cx.update(|window, cx| window.focused(cx)).expect("the Explorer takes the focus");
-    let outcome = workbench.update_in(cx, |workbench, window, cx| {
-        window.blur(cx);
-        // The side bar takes the focus inside the batch, so the GPUI handoff runs before Cut.
-        let batch = json!({ "commands": ["workbench.view.explorer", "editor.action.clipboardCutAction"] });
-        workbench.execute_command_with_owner("runCommands", vec![batch], Some(Default::default()), window, cx)
-    });
-    cx.run_until_parked();
-    let Outcome::Pending(mut reply) = outcome else { panic!("expected batch") };
-    assert_eq!(reply.try_recv().unwrap(), Some(Err(super::missing_webview_error("cut"))));
-    cx.update(|window, _| assert!(side_bar.is_focused(window), "the refused Cut must leave the side bar focused"));
+    // No WebView has the keyboard and the menu's page is gone: untagged children route by focus,
+    // so the Workbench serves them (its Copy takes the selected GPUI text) and the batch goes on.
+    for command in ["editor.action.clipboardCopyAction", "editor.action.clipboardCutAction"] {
+        let outcome = workbench.update_in(cx, |workbench, window, cx| {
+            window.blur(cx);
+            // The side bar takes the focus inside the batch, so the GPUI handoff runs before the edit.
+            let batch = json!({ "commands": ["workbench.view.explorer", command] });
+            workbench.execute_command_with_owner("runCommands", vec![batch], Some(Default::default()), window, cx)
+        });
+        cx.run_until_parked();
+        let Outcome::Pending(mut reply) = outcome else { panic!("expected batch") };
+        assert_eq!(reply.try_recv().unwrap(), Some(Ok(Value::Null)), "{command}");
+        cx.update(|window, _| assert!(side_bar.is_focused(window), "{command} must leave the side bar focused"));
+    }
 }
 
 #[gpui::test]

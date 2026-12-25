@@ -115,10 +115,16 @@ struct MenuInvocation {
     /// The host serializes a rethrown callback error as a `CommandError` with only a message
     /// (extHostCommands.ts `_executeContributedCommand`), dropping the refusal's code.
     refused: Option<Value>,
+    /// The first refused Cut or Copy, with the clipboard text it left in place for later batch steps.
+    clipboard_refusal: Option<(Value, Option<String>)>,
 }
 
 fn is_menu_refusal(error: &Value) -> bool {
     error["code"] == "NoWebviewMenuTarget"
+}
+
+fn clipboard_text(cx: &gpui::App) -> Option<String> {
+    cx.read_from_clipboard().and_then(|item| item.text())
 }
 
 /// Registrations of one id stack: the newest runs, and removing it brings back the one under it.
@@ -147,9 +153,13 @@ pub fn is_position(value: &Value) -> bool {
 
 impl Commands {
     /// The first refusal is the one a later clipboard step would have depended on.
-    fn record_menu_refusal(&mut self, key: &str, error: &Value) {
+    /// `clipboard` is the clipboard text a refused Cut or Copy left in place, `None` for Paste.
+    fn record_menu_refusal(&mut self, key: &str, error: &Value, clipboard: Option<Option<String>>) {
         if let Some(call) = self.menu_invocations.get_mut(key) {
             call.refused.get_or_insert_with(|| error.clone());
+            if let Some(clipboard) = clipboard {
+                call.clipboard_refusal.get_or_insert_with(|| (error.clone(), clipboard));
+            }
         }
     }
 
@@ -226,6 +236,7 @@ impl Workbench {
     }
 
     pub(crate) fn call_contributed_command(&mut self, id: &str, mut args: Vec<Value>, window: &Window, cx: &mut Context<Self>) -> Outcome {
+        let in_batch = matches!(self.webview_panels.context_menu_panel, Some(WebviewCommandTarget::Batch(_)));
         let invocation = self.webview_panels.context_menu_panel.as_ref().and_then(|target| {
             target.menu_owner()?;
             let context = args.first_mut()?.as_object_mut()?;
@@ -236,7 +247,7 @@ impl Workbench {
             let key = crate::debug::generate_uuid();
             context.insert(MENU_INVOCATION.into(), json!(key));
             self.commands.menu_invocations.insert(key.clone(), MenuInvocation {
-                host: self.extension_host_starts, window: window.window_handle().window_id(), view_type, target: target.clone().deferred(), refused: None,
+                host: self.extension_host_starts, window: window.window_handle().window_id(), view_type, target: target.clone().deferred(), refused: None, clipboard_refusal: None,
             });
             Some(key)
         });
@@ -247,14 +258,19 @@ impl Workbench {
         let (sender, receiver) = oneshot::channel();
         cx.spawn(async move |workbench, cx| {
             let result = reply.await;
-            let refused = workbench.update(cx, |workbench, _| {
-                workbench.commands.menu_invocations.remove(&key).and_then(|call| call.refused)
-            }).ok().flatten();
+            let (refused, unreplaced) = workbench.update(cx, |workbench, cx| {
+                let call = workbench.commands.menu_invocations.remove(&key)?;
+                // A batch's later steps would read the clipboard the refused Cut or Copy left.
+                let unreplaced = call.clipboard_refusal.filter(|(_, before)| in_batch && *before == clipboard_text(cx)).map(|(refusal, _)| refusal);
+                Some((call.refused, unreplaced))
+            }).ok().flatten().unwrap_or_default();
             if let Ok(result) = result {
                 // A callback that rethrows a nested refusal must still stop enclosing batches.
                 // The callback may also have failed for its own reason: keep its message.
-                let result = match (result, refused) {
-                    (Err(error), Some(mut refusal)) if !is_menu_refusal(&error) => {
+                // One that caught a refused Cut or Copy and succeeded without writing the
+                // clipboard itself leaves later batch steps the old contents: stop them too.
+                let result = match (result, refused, unreplaced) {
+                    (Err(error), Some(mut refusal), _) if !is_menu_refusal(&error) => {
                         for field in ["message", "stack"] {
                             if let Some(value) = error.get(field) {
                                 refusal[field] = value.clone();
@@ -262,7 +278,8 @@ impl Workbench {
                         }
                         Err(refusal)
                     }
-                    (result, _) => result,
+                    (Ok(_), _, Some(refusal)) => Err(refusal),
+                    (result, _, _) => result,
                 };
                 let _ = sender.send(result);
             }
@@ -302,11 +319,12 @@ impl Workbench {
         };
         // Only the built-in webview route needs a live owner. Activation may
         // supply an override that does not use the workbench selection at all.
+        let copies = matches!(clipboard_command(id), Some("cut" | "copy"));
         let outcome = self.execute_command_for_target(id, args, target, window, cx);
         let Some(key) = invocation_key else { return outcome };
         match outcome {
             Outcome::Ready(Err(error)) if is_menu_refusal(&error) => {
-                self.commands.record_menu_refusal(&key, &error);
+                self.commands.record_menu_refusal(&key, &error, copies.then(|| clipboard_text(cx)));
                 Outcome::Ready(Err(error))
             }
             Outcome::Pending(reply) => {
@@ -314,7 +332,7 @@ impl Workbench {
                 cx.spawn(async move |workbench, cx| {
                     let Ok(result) = reply.await else { return };
                     if let Err(error) = &result && is_menu_refusal(error) {
-                        let _ = workbench.update(cx, |workbench, _| workbench.commands.record_menu_refusal(&key, error));
+                        let _ = workbench.update(cx, |workbench, cx| workbench.commands.record_menu_refusal(&key, error, copies.then(|| clipboard_text(cx))));
                     }
                     let _ = sender.send(result);
                 }).detach();

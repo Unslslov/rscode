@@ -427,6 +427,54 @@ fn a_callback_failing_after_a_caught_refusal_keeps_its_message_and_stops_the_bat
 }
 
 #[gpui::test]
+fn a_callback_succeeding_after_a_caught_copy_refusal_stops_the_batch_unless_it_wrote_the_clipboard(cx: &mut TestAppContext) {
+    let (workbench, cx, host) = workbench_with_host(cx);
+    let id = "test.copyOrFallBack";
+    let copy = "editor.action.clipboardCopyAction";
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.answer_host_request("MainThreadCommands", "$registerCommand", &[json!(id)], window, cx).unwrap();
+        let recorded = calls.clone();
+        workbench.commands.register("after", move |_, _, _, _| {
+            recorded.borrow_mut().push("after");
+            Outcome::done()
+        });
+    });
+    for writes_clipboard in [false, true] {
+        calls.borrow_mut().clear();
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into())));
+        let outcome = workbench.update_in(cx, |workbench, window, cx| {
+            let batch = json!({ "commands": [{ "command": id, "args": { "webview": "preview" } }, "after"] });
+            workbench.execute_command_with_owner("runCommands", vec![batch], Some(Default::default()), window, cx)
+        });
+        cx.run_until_parked();
+        let message = host.try_iter().find(|call| call.method == "$executeContributedCommand").expect("the contributed callback runs");
+        let nested = workbench.update_in(cx, |workbench, window, cx| workbench.execute_forwarded_command(copy, vec![message.args[1].clone()], None, window, cx));
+        cx.run_until_parked();
+        let refusal = match nested {
+            Outcome::Ready(result) => result,
+            Outcome::Pending(mut pending) => pending.try_recv().unwrap().expect("Copy settles"),
+        };
+        assert_eq!(refusal, Err(super::missing_webview_error("copy")));
+        // The callback catches the refusal; it may write the clipboard itself (env.clipboard.writeText).
+        if writes_clipboard {
+            cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("fallback".into())));
+        }
+        message.reply.unwrap().send(Ok(Value::Null)).unwrap();
+        cx.run_until_parked();
+        let Outcome::Pending(mut reply) = outcome else { panic!("expected batch") };
+        let result = reply.try_recv().unwrap().expect("the batch settles");
+        if writes_clipboard {
+            assert_eq!(result, Ok(Value::Null));
+            assert_eq!(*calls.borrow(), ["after"], "the callback replaced the clipboard output");
+        } else {
+            assert_eq!(result.expect_err("the batch fails")["code"], "NoWebviewMenuTarget");
+            assert!(calls.borrow().is_empty(), "a later step must not consume the old clipboard");
+        }
+    }
+}
+
+#[gpui::test]
 fn contributed_menu_context_is_valid_only_during_its_host_call(cx: &mut TestAppContext) {
     let (workbench, cx, host) = workbench_with_host(cx);
     let id = "test.forwardMenu";

@@ -61,6 +61,10 @@ pub struct WebviewPanels {
     /// and the window, main or editor window, whose focus the handle holds.
     #[cfg(target_os = "windows")]
     menu_gpui_return: Option<(WebviewMenuOwner, gpui::WeakFocusHandle, gpui::WindowId)>,
+    /// Linux: the page that had the keyboard when its menu opened, with the menu's window. The
+    /// menu takes the page keyboard and its dismissal does not give it back, so until anything
+    /// takes the focus there, focus routing still means that page.
+    menu_keyboard_page: Option<(WebviewMenuOwner, gpui::WindowId)>,
     pub(super) custom_editors: CustomEditors,
     events: Option<UnboundedSender<WebviewEvent>>,
     /// `$registerSerializer` view types.
@@ -426,8 +430,7 @@ impl Workbench {
     /// Runs each render: the active panel's webview exists, the others hide or are released, and a webview
     /// gives the keyboard back once GPUI focused one of its own elements.
     pub(super) fn update_webview_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(target_os = "windows")]
-        self.end_departed_menu_gpui_return(window);
+        self.end_departed_menu_focus(window, cx);
         self.update_webview_views(cx);
         self.sync_media_fullscreen();
         let visible_views = self.visible_webview_views();
@@ -826,8 +829,10 @@ impl Workbench {
                     #[cfg(target_os = "windows")]
                     document_generation,
                 };
+                let mut had_keyboard = false;
                 if let Some(panel) = self.webview_panel_mut(&owner.handle) && let Some(webview) = panel.webview.as_mut() {
                     owner.instance = Some(webview.instance());
+                    had_keyboard = webview.has_keyboard();
                     // The native right-click can beat the next did-focus poll. The GPUI
                     // handle then predates the click and must not be saved for dismissal.
                     #[cfg(target_os = "windows")]
@@ -838,6 +843,9 @@ impl Workbench {
                     webview.save_selection();
                 }
                 self.show_context_menu_actions(actions, &context, anchor, vec![Value::Object(arg)], window, cx);
+                // A press gives a Linux page the keyboard, so a right click into it had it here.
+                let keeps_keyboard = cfg!(target_os = "linux") && had_keyboard && self.context_menu.is_some();
+                self.webview_panels.menu_keyboard_page = keeps_keyboard.then(|| (owner.clone(), window.window_handle().window_id()));
                 if let Some(menu) = &mut self.context_menu {
                     #[cfg(target_os = "windows")]
                     {
@@ -1193,8 +1201,12 @@ impl Workbench {
             let page = index.and_then(|index| panels[index].webview.as_ref()).filter(|page| owner.owns(page));
             // An untagged batch child follows the focus, as Workbench routing does: a menu page
             // without the keyboard, whatever the menu's own exceptions allow, leaves the edit to
-            // the Workbench (the selected GPUI text, the focused input or nothing).
-            if !menu_authority && !page.is_some_and(|page| page.has_keyboard()) {
+            // the Workbench (the selected GPUI text, the focused input or nothing). On Linux the
+            // menu itself took the keyboard of the page it opened on and never gives it back:
+            // until anything else takes the focus, that page is still the one focus routing means.
+            let keyboard = page.is_some_and(|page| page.has_keyboard())
+                || (cfg!(target_os = "linux") && self.menu_keyboard_page_holds(owner, window, cx));
+            if !menu_authority && !keyboard {
                 return None;
             }
             let (Some(index), Some(page)) = (index, page) else { return unavailable() };
@@ -1290,6 +1302,32 @@ impl Workbench {
         if self.webview_panels.menu_gpui_return.as_ref().is_some_and(|(_, focus, holder)| *holder == id && !focus.upgrade().is_some_and(|focus| focus.is_focused(window))) {
             self.webview_panels.menu_gpui_return = None;
         }
+    }
+
+    /// Runs at each render of a window: the menu focus records that window's focus left end.
+    pub(super) fn end_departed_menu_focus(&mut self, window: &Window, cx: &App) {
+        #[cfg(target_os = "windows")]
+        self.end_departed_menu_gpui_return(window);
+        // The Linux page keeps its claim only while nothing else has the focus or the keyboard.
+        let id = window.window_handle().window_id();
+        if self.webview_panels.menu_keyboard_page.as_ref().is_some_and(|(_, holder)| *holder == id)
+            && self.context_menu.is_none()
+            && (window.focused(cx).is_some() || self.keyboard_webview().is_some())
+        {
+            self.webview_panels.menu_keyboard_page = None;
+        }
+    }
+
+    /// The menu took this page's keyboard, and since its dismissal nothing took the focus.
+    fn menu_keyboard_page_holds(&self, owner: &WebviewMenuOwner, window: &Window, cx: &App) -> bool {
+        self.webview_panels.menu_keyboard_page.as_ref().is_some_and(|(menu, holder)| {
+            let same_page = match (&menu.instance, &owner.instance) {
+                (Some(menu), Some(owner)) => menu.matches(owner),
+                (menu, owner) => menu.is_none() && owner.is_none(),
+            };
+            *holder == window.window_handle().window_id() && menu.handle == owner.handle && same_page
+                && self.context_menu.is_none() && window.focused(cx).is_none()
+        })
     }
 
     #[cfg(target_os = "windows")]
@@ -1888,6 +1926,30 @@ mod tests {
                 workbench.hide_context_menu(window, cx);
             });
         }
+    }
+
+    /// Linux sets the record at a right click into a page with the keyboard; unit tests have no page.
+    #[gpui::test]
+    fn a_menu_keeps_the_keyboard_page_it_took_until_the_focus_moves(cx: &mut gpui::TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        let owner = WebviewMenuOwner { handle: "h1".into(), ..Default::default() };
+        let other = WebviewMenuOwner { handle: "h2".into(), ..Default::default() };
+        workbench.update_in(cx, |workbench, window, cx| {
+            window.blur(cx);
+            workbench.webview_panels.menu_keyboard_page = Some((owner.clone(), window.window_handle().window_id()));
+            assert!(workbench.menu_keyboard_page_holds(&owner, window, cx), "the dismissal left no focus");
+            assert!(!workbench.menu_keyboard_page_holds(&other, window, cx), "another page had no keyboard");
+            workbench.update_webview_panels(window, cx);
+            assert!(workbench.menu_keyboard_page_holds(&owner, window, cx), "a repaint with no focus keeps the claim");
+            window.focus(&workbench.editor_focus, cx);
+            assert!(!workbench.menu_keyboard_page_holds(&owner, window, cx), "a GPUI element took the focus");
+            workbench.update_webview_panels(window, cx);
+            window.blur(cx);
+            assert!(!workbench.menu_keyboard_page_holds(&owner, window, cx), "leaving the focus again grants nothing");
+        });
     }
 
     #[cfg(target_os = "windows")]

@@ -255,8 +255,12 @@ fn route(proxy: &str, method: &str) -> Option<(Path, Handler)> {
         }),
         ("MainThreadLanguageFeatures", _) => (Forwarded, unknown_method),
         ("MainThreadClipboard", "$readText") => (Blocking, |_, _, _, cx| Outcome::Ready(Ok(json!(cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default())))),
-        ("MainThreadClipboard", "$writeText") => (Blocking, |_, request, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(arg(&request, 0).as_str().unwrap_or_default().to_string()));
+        ("MainThreadClipboard", "$writeText") => (Blocking, |workbench, request, window, cx| {
+            let text = request.args.first().and_then(Value::as_str).unwrap_or_default();
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+            if let Some(key) = request.args.get(1).and_then(Value::as_str) {
+                workbench.record_menu_write(key, text, window);
+            }
             Outcome::done()
         }),
         ("MainThreadPower", _) => (Blocking, |_, request, _, _| Outcome::Ready(crate::power::request(&request.method, &request.args).map_err(|error| serialized_error(&error)))),

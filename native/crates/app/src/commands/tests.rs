@@ -440,7 +440,10 @@ fn a_callback_succeeding_after_a_caught_copy_refusal_stops_the_batch_unless_it_w
             Outcome::done()
         });
     });
-    for writes_clipboard in [false, true] {
+    for (fallback, external, resume) in [
+        (None, false, false), (Some("before"), false, true), (Some("fallback"), false, true),
+        (None, true, false), (Some("fallback"), true, false),
+    ] {
         calls.borrow_mut().clear();
         cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into())));
         let outcome = workbench.update_in(cx, |workbench, window, cx| {
@@ -457,14 +460,20 @@ fn a_callback_succeeding_after_a_caught_copy_refusal_stops_the_batch_unless_it_w
         };
         assert_eq!(refusal, Err(super::missing_webview_error("copy")));
         // The callback catches the refusal; it may write the clipboard itself (env.clipboard.writeText).
-        if writes_clipboard {
-            cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("fallback".into())));
+        if let Some(text) = fallback {
+            let key = message.args[1][super::MENU_INVOCATION].clone();
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.answer_host_request("MainThreadClipboard", "$writeText", &[json!(text), key], window, cx).unwrap();
+            });
+        }
+        if external {
+            cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("unrelated".into())));
         }
         message.reply.unwrap().send(Ok(Value::Null)).unwrap();
         cx.run_until_parked();
         let Outcome::Pending(mut reply) = outcome else { panic!("expected batch") };
         let result = reply.try_recv().unwrap().expect("the batch settles");
-        if writes_clipboard {
+        if resume {
             assert_eq!(result, Ok(Value::Null));
             assert_eq!(*calls.borrow(), ["after"], "the callback replaced the clipboard output");
         } else {

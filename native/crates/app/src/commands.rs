@@ -115,7 +115,7 @@ struct MenuInvocation {
     /// The host serializes a rethrown callback error as a `CommandError` with only a message
     /// (extHostCommands.ts `_executeContributedCommand`), dropping the refusal's code.
     refused: Option<Value>,
-    /// The first refused Cut or Copy, with the clipboard text it left in place for later batch steps.
+    /// The first refused Cut or Copy and the last fallback written by this callback since refusal.
     clipboard_refusal: Option<(Value, Option<String>)>,
 }
 
@@ -153,12 +153,11 @@ pub fn is_position(value: &Value) -> bool {
 
 impl Commands {
     /// The first refusal is the one a later clipboard step would have depended on.
-    /// `clipboard` is the clipboard text a refused Cut or Copy left in place, `None` for Paste.
-    fn record_menu_refusal(&mut self, key: &str, error: &Value, clipboard: Option<Option<String>>) {
+    fn record_menu_refusal(&mut self, key: &str, error: &Value, copies: bool) {
         if let Some(call) = self.menu_invocations.get_mut(key) {
             call.refused.get_or_insert_with(|| error.clone());
-            if let Some(clipboard) = clipboard {
-                call.clipboard_refusal.get_or_insert_with(|| (error.clone(), clipboard));
+            if copies {
+                call.clipboard_refusal.get_or_insert_with(|| (error.clone(), None)).1 = None;
             }
         }
     }
@@ -235,6 +234,16 @@ impl Workbench {
         self.execute_command_with_owner(id, args, None, window, cx)
     }
 
+    pub(crate) fn record_menu_write(&mut self, key: &str, text: &str, window: &Window) {
+        let Some(call) = self.commands.menu_invocations.get(key) else { return };
+        if !self.is_current_host(call.host) || call.window != window.window_handle().window_id() {
+            return;
+        }
+        if let Some((_, written)) = self.commands.menu_invocations.get_mut(key).and_then(|call| call.clipboard_refusal.as_mut()) {
+            *written = Some(text.to_owned());
+        }
+    }
+
     pub(crate) fn call_contributed_command(&mut self, id: &str, mut args: Vec<Value>, window: &Window, cx: &mut Context<Self>) -> Outcome {
         let in_batch = matches!(self.webview_panels.context_menu_panel, Some(WebviewCommandTarget::Batch(_)));
         let invocation = self.webview_panels.context_menu_panel.as_ref().and_then(|target| {
@@ -260,8 +269,11 @@ impl Workbench {
             let result = reply.await;
             let (refused, unreplaced) = workbench.update(cx, |workbench, cx| {
                 let call = workbench.commands.menu_invocations.remove(&key)?;
-                // A batch's later steps would read the clipboard the refused Cut or Copy left.
-                let unreplaced = call.clipboard_refusal.filter(|(_, before)| in_batch && *before == clipboard_text(cx)).map(|(refusal, _)| refusal);
+                // A write by another command cannot satisfy this refusal. Also check that
+                // the callback's output has not been overwritten before the batch resumes.
+                let unreplaced = call.clipboard_refusal.filter(|(_, written)| {
+                    in_batch && (written.is_none() || *written != clipboard_text(cx))
+                }).map(|(refusal, _)| refusal);
                 Some((call.refused, unreplaced))
             }).ok().flatten().unwrap_or_default();
             if let Ok(result) = result {
@@ -324,7 +336,7 @@ impl Workbench {
         let Some(key) = invocation_key else { return outcome };
         match outcome {
             Outcome::Ready(Err(error)) if is_menu_refusal(&error) => {
-                self.commands.record_menu_refusal(&key, &error, copies.then(|| clipboard_text(cx)));
+                self.commands.record_menu_refusal(&key, &error, copies);
                 Outcome::Ready(Err(error))
             }
             Outcome::Pending(reply) => {
@@ -332,7 +344,7 @@ impl Workbench {
                 cx.spawn(async move |workbench, cx| {
                     let Ok(result) = reply.await else { return };
                     if let Err(error) = &result && is_menu_refusal(error) {
-                        let _ = workbench.update(cx, |workbench, cx| workbench.commands.record_menu_refusal(&key, error, copies.then(|| clipboard_text(cx))));
+                        let _ = workbench.update(cx, |workbench, _| workbench.commands.record_menu_refusal(&key, error, copies));
                     }
                     let _ = sender.send(result);
                 }).detach();

@@ -83,12 +83,10 @@ pub struct WebviewPanels {
 pub(crate) struct WebviewMenuOwner {
     handle: String,
     instance: Option<webview::WebviewInstance>,
-    #[cfg(target_os = "windows")]
     document_generation: u64,
 }
 
 impl WebviewMenuOwner {
-    #[cfg(target_os = "windows")]
     fn matches_document(&self, panel: &WebviewPanel) -> bool {
         self.handle == panel.handle && self.document_generation == panel.document_generation
     }
@@ -806,6 +804,8 @@ impl Workbench {
                 // A content refresh can overtake an event queued by the previous frame.
                 #[cfg(target_os = "windows")]
                 let Some(document_generation) = data["rscodeDocumentGeneration"].as_u64().filter(|generation| *generation == panel.document_generation) else { return };
+                #[cfg(not(target_os = "windows"))]
+                let document_generation = panel.document_generation;
                 // webviewElement.ts: the menu at the press, with the `data-vscode-context` keys and the webview id.
                 let (view_type, origin) = (panel.view_type.clone(), panel.bounds.get().origin);
                 let mut context = self.key_context(window);
@@ -826,7 +826,6 @@ impl Workbench {
                 let mut owner = WebviewMenuOwner {
                     handle: event.id,
                     instance: None,
-                    #[cfg(target_os = "windows")]
                     document_generation,
                 };
                 let mut had_keyboard = false;
@@ -1326,6 +1325,8 @@ impl Workbench {
                 (menu, owner) => menu.is_none() && owner.is_none(),
             };
             *holder == window.window_handle().window_id() && menu.handle == owner.handle && same_page
+                && menu.document_generation == owner.document_generation
+                && self.webview_panels.panels.iter().any(|panel| owner.matches_document(panel))
                 && self.context_menu.is_none() && window.focused(cx).is_none()
         })
     }
@@ -1939,6 +1940,8 @@ mod tests {
         let other = WebviewMenuOwner { handle: "h2".into(), ..Default::default() };
         workbench.update_in(cx, |workbench, window, cx| {
             window.blur(cx);
+            let panel = WebviewPanel::new(owner.handle.clone(), WEBVIEW_PANEL_SCHEME.into(), PathBuf::new(), "test", String::new(), &Value::Null, Value::Null, false, None);
+            workbench.webview_panels.panels.push(panel);
             workbench.webview_panels.menu_keyboard_page = Some((owner.clone(), window.window_handle().window_id()));
             assert!(workbench.menu_keyboard_page_holds(&owner, window, cx), "the dismissal left no focus");
             assert!(!workbench.menu_keyboard_page_holds(&other, window, cx), "another page had no keyboard");
@@ -1949,6 +1952,10 @@ mod tests {
             workbench.update_webview_panels(window, cx);
             window.blur(cx);
             assert!(!workbench.menu_keyboard_page_holds(&owner, window, cx), "leaving the focus again grants nothing");
+            workbench.webview_panels.menu_keyboard_page = Some((owner.clone(), window.window_handle().window_id()));
+            assert!(workbench.menu_keyboard_page_holds(&owner, window, cx));
+            workbench.webview_panel_mut(&owner.handle).unwrap().update_content();
+            assert!(!workbench.menu_keyboard_page_holds(&owner, window, cx), "refresh expires the borrowed keyboard");
         });
     }
 

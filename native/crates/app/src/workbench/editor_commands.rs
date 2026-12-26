@@ -496,6 +496,7 @@ impl Workbench {
             // The browser's copy of the selected text; a cut of it, which cannot be edited, does nothing.
             let selected = self.text_selection.to_text();
             if !cut && !selected.is_empty() {
+                self.record_command_write(&selected);
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected));
             }
             return Outcome::done();
@@ -529,6 +530,7 @@ impl Workbench {
             "mode": mode,
         });
         self.prepare_document_paste(&mut metadata, cx);
+        self.record_command_write(&copied.text);
         cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(copied.text, metadata));
         if let Some(html) = html {
             crate::clipboard::write_html(&html, cx);

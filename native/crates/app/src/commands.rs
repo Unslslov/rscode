@@ -115,12 +115,28 @@ struct MenuInvocation {
     /// The host serializes a rethrown callback error as a `CommandError` with only a message
     /// (extHostCommands.ts `_executeContributedCommand`), dropping the refusal's code.
     refused: Option<Value>,
+    refusals: u64,
     /// The first refused Cut or Copy and the last fallback written by this callback since refusal.
     clipboard_refusal: Option<(Value, Option<String>)>,
 }
 
+impl MenuInvocation {
+    fn unreplaced_output(&self, cx: &gpui::App) -> Option<Value> {
+        let (error, written) = self.clipboard_refusal.as_ref()?;
+        (written.is_none() || *written != clipboard_text(cx)).then(|| error.clone())
+    }
+}
+
 fn is_menu_refusal(error: &Value) -> bool {
     error["code"] == "NoWebviewMenuTarget"
+}
+
+fn clipboard_output(text: &str) -> String {
+    // Match GPUI's CF_UNICODETEXT write and subsequent LF-normalized read.
+    #[cfg(target_os = "windows")]
+    return text.replace('\0', " ").replace("\r\n", "\n");
+    #[cfg(not(target_os = "windows"))]
+    text.to_owned()
 }
 
 fn clipboard_text(cx: &gpui::App) -> Option<String> {
@@ -133,6 +149,8 @@ pub struct Commands {
     handlers: BTreeMap<String, Vec<(Registration, Handler)>>,
     next_registration: Registration,
     menu_invocations: BTreeMap<String, MenuInvocation>,
+    /// Only installed while the handler runs. A batch captures its own copy across awaits.
+    callback: Option<String>,
 }
 
 /// What `registerCommand` returns: disposing it removes that one registration, wherever it sits in its id's stack.
@@ -155,6 +173,7 @@ impl Commands {
     /// The first refusal is the one a later clipboard step would have depended on.
     fn record_menu_refusal(&mut self, key: &str, error: &Value, copies: bool) {
         if let Some(call) = self.menu_invocations.get_mut(key) {
+            call.refusals += 1;
             call.refused.get_or_insert_with(|| error.clone());
             if copies {
                 call.clipboard_refusal.get_or_insert_with(|| (error.clone(), None)).1 = None;
@@ -234,13 +253,20 @@ impl Workbench {
         self.execute_command_with_owner(id, args, None, window, cx)
     }
 
+    pub(crate) fn record_command_write(&mut self, text: &str) {
+        let Some(key) = self.commands.callback.as_ref() else { return };
+        if let Some((_, written)) = self.commands.menu_invocations.get_mut(key).and_then(|call| call.clipboard_refusal.as_mut()) {
+            *written = Some(clipboard_output(text));
+        }
+    }
+
     pub(crate) fn record_menu_write(&mut self, key: &str, text: &str, window: &Window) {
         let Some(call) = self.commands.menu_invocations.get(key) else { return };
         if !self.is_current_host(call.host) || call.window != window.window_handle().window_id() {
             return;
         }
         if let Some((_, written)) = self.commands.menu_invocations.get_mut(key).and_then(|call| call.clipboard_refusal.as_mut()) {
-            *written = Some(text.to_owned());
+            *written = Some(clipboard_output(text));
         }
     }
 
@@ -256,7 +282,7 @@ impl Workbench {
             let key = crate::debug::generate_uuid();
             context.insert(MENU_INVOCATION.into(), json!(key));
             self.commands.menu_invocations.insert(key.clone(), MenuInvocation {
-                host: self.extension_host_starts, window: window.window_handle().window_id(), view_type, target: target.clone().deferred(), refused: None, clipboard_refusal: None,
+                host: self.extension_host_starts, window: window.window_handle().window_id(), view_type, target: target.clone().deferred(), refused: None, refusals: 0, clipboard_refusal: None,
             });
             Some(key)
         });
@@ -271,9 +297,7 @@ impl Workbench {
                 let call = workbench.commands.menu_invocations.remove(&key)?;
                 // A write by another command cannot satisfy this refusal. Also check that
                 // the callback's output has not been overwritten before the batch resumes.
-                let unreplaced = call.clipboard_refusal.filter(|(_, written)| {
-                    in_batch && (written.is_none() || *written != clipboard_text(cx))
-                }).map(|(refusal, _)| refusal);
+                let unreplaced = if in_batch { call.unreplaced_output(cx) } else { None };
                 Some((call.refused, unreplaced))
             }).ok().flatten().unwrap_or_default();
             if let Ok(result) = result {
@@ -301,7 +325,15 @@ impl Workbench {
 
     /// JSON can identify a webview command but cannot establish which live page sent it.
     /// Keep that distinction through nested batches without classifying native commands.
-    pub(crate) fn execute_forwarded_command(&mut self, id: &str, mut args: Vec<Value>, target: Option<WebviewCommandTarget>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+    pub(crate) fn execute_forwarded_command(&mut self, id: &str, args: Vec<Value>, target: Option<WebviewCommandTarget>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        self.execute_callback_command(id, args, target, None, window, cx)
+    }
+
+    pub(crate) fn execute_callback_command(&mut self, id: &str, mut args: Vec<Value>, target: Option<WebviewCommandTarget>, callback: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        // Attribution is separate from target selection. An untagged Copy still follows focus.
+        let callback = callback.filter(|key| self.commands.menu_invocations.get(key).is_some_and(|call| {
+            self.is_current_host(call.host) && call.window == window.window_handle().window_id()
+        }));
         let mut invocation_key = None;
         let target = match target {
             None | Some(WebviewCommandTarget::ForwardedBatch) => {
@@ -332,7 +364,7 @@ impl Workbench {
         // Only the built-in webview route needs a live owner. Activation may
         // supply an override that does not use the workbench selection at all.
         let copies = matches!(clipboard_command(id), Some("cut" | "copy"));
-        let outcome = self.execute_command_for_target(id, args, target, window, cx);
+        let outcome = self.execute_scoped_command(id, args, (target, callback), window, cx);
         let Some(key) = invocation_key else { return outcome };
         match outcome {
             Outcome::Ready(Err(error)) if is_menu_refusal(&error) => {
@@ -360,6 +392,10 @@ impl Workbench {
 
     /// Keep the menu target on this invocation across onCommand activation.
     fn execute_command_for_target(&mut self, id: &str, args: Vec<Value>, owner: Option<WebviewCommandTarget>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        self.execute_scoped_command(id, args, (owner, None), window, cx)
+    }
+
+    fn execute_scoped_command(&mut self, id: &str, args: Vec<Value>, (owner, callback): (Option<WebviewCommandTarget>, Option<String>), window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         self.welcome_command_executed(id);
         self.record_terminal_command(id);
         let side = self.leave_side_group_for(id);
@@ -369,7 +405,7 @@ impl Workbench {
         // there would run a key's command after the keys typed behind it.
         let run_now = !self.host.activation_events.contains(&event) || activation.clone().now_or_never().is_some() || !self.host.installed_extensions_registered;
         if let Some(handler) = self.commands.get(id).filter(|_| run_now) {
-            let outcome = self.run_handler(id, &handler, args, owner, window, cx);
+            let outcome = self.run_handler(id, &handler, args, (owner, callback), window, cx);
             if let Some(side) = side {
                 self.return_to_side_group(side);
             }
@@ -387,7 +423,7 @@ impl Workbench {
             }
             let outcome = workbench.update_in(cx, |workbench, window, cx| match workbench.commands.get(&id) {
                 _ if !workbench.is_current_host(start) => Outcome::error("Canceled"),
-                Some(handler) => workbench.run_handler(&id, &handler, args, owner, window, cx),
+                Some(handler) => workbench.run_handler(&id, &handler, args, (owner, callback), window, cx),
                 None => Outcome::error(format!("command '{id}' not found")),
             });
             let result = match outcome {
@@ -402,13 +438,15 @@ impl Workbench {
     }
 
     /// Runs a command's handler; the multi-cursor commands then announce the cursors they added.
-    fn run_handler(&mut self, id: &str, handler: &Handler, args: Vec<Value>, owner: Option<WebviewCommandTarget>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+    fn run_handler(&mut self, id: &str, handler: &Handler, args: Vec<Value>, (owner, callback): (Option<WebviewCommandTarget>, Option<String>), window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let announced = crate::editor::ANNOUNCES_CURSOR_CHANGE.contains(&id);
         let before = self.editors.active().filter(|_| announced).map(|editor| editor.selections.clone());
         #[cfg(target_os = "windows")]
         let batch_focus = matches!(&owner, Some(WebviewCommandTarget::Batch(_))).then(|| window.focused(cx));
         let previous = std::mem::replace(&mut self.webview_panels.context_menu_panel, owner);
+        let previous_callback = std::mem::replace(&mut self.commands.callback, callback);
         let outcome = handler(self, args, window, cx);
+        self.commands.callback = previous_callback;
         self.webview_panels.context_menu_panel = previous;
         #[cfg(target_os = "windows")]
         if let Some(before) = batch_focus && needs_batch_handoff(id, before != window.focused(cx)) {
@@ -441,16 +479,40 @@ impl Workbench {
                 WebviewCommandTarget::Page(page) | WebviewCommandTarget::DeferredPage(page) => WebviewCommandTarget::Batch(page),
                 other => other,
             });
+            let callback = workbench.commands.callback.clone();
             cx.spawn_in(window, async move |workbench, cx| {
                 for (id, args) in commands {
-                    let Ok(outcome) = workbench.update_in(cx, |workbench, window, cx| match &owner {
-                        None => workbench.execute_command(&id, args, window, cx),
-                        Some(_) => workbench.execute_forwarded_command(&id, args, owner.clone(), window, cx),
+                    let Ok((outcome, checkpoint)) = workbench.update_in(cx, |workbench, window, cx| {
+                        let checkpoint = callback.as_ref().and_then(|key| workbench.commands.menu_invocations.get(key)).map(|call| call.refusals);
+                        let outcome = match &owner {
+                            None => workbench.execute_command(&id, args, window, cx),
+                            Some(_) => workbench.execute_callback_command(&id, args, owner.clone(), callback.clone(), window, cx),
+                        };
+                        (outcome, checkpoint)
                     }) else { return };
                     let result = match outcome {
                         Outcome::Ready(result) => result,
                         Outcome::Pending(pending) => pending.await.unwrap_or(Ok(Value::Null)),
                     };
+                    // A contributed child can swallow a refusal or rethrow it without its code.
+                    // Check before the next consumer, not just when the outer callback returns.
+                    if let (Some(key), Some(before)) = (&callback, checkpoint) {
+                        let failure = workbench.update(cx, |workbench, cx| {
+                            let Some(call) = workbench.commands.menu_invocations.get(key) else { return Some(missing_webview_error(&id)) };
+                            if call.refusals == before {
+                                return None;
+                            }
+                            if result.is_err() {
+                                return call.refused.clone();
+                            }
+                            call.unreplaced_output(cx)
+                        });
+                        match failure {
+                            Ok(Some(error)) => { let _ = sender.send(Err(error)); return; }
+                            Err(_) => return,
+                            Ok(None) => {}
+                        }
+                    }
                     if let Err(error) = result {
                         // A later step may consume the previous clipboard contents. Stop
                         // every enclosing batch and report the failure once at the caller,

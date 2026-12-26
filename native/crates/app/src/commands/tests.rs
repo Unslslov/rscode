@@ -357,6 +357,55 @@ fn sidebar_focus_without_a_page_leaves_untagged_menu_clipboard_children_to_the_w
 }
 
 #[gpui::test]
+fn forwarded_batches_stop_before_consuming_a_swallowed_refusal(cx: &mut TestAppContext) {
+    check_forwarded_refusal(cx, Ok(Value::Null));
+}
+
+#[gpui::test]
+fn forwarded_batches_propagate_a_rethrown_refusal(cx: &mut TestAppContext) {
+    check_forwarded_refusal(cx, Err(super::error_value("Command 'Copy' resulted in an error")));
+}
+
+fn check_forwarded_refusal(cx: &mut TestAppContext, response: Result<Value, Value>) {
+    let (workbench, cx, host) = workbench_with_host(cx);
+    let outer = workbench.update_in(cx, |workbench, window, cx| {
+        for id in ["test.outer", "test.inner"] {
+            workbench.answer_host_request("MainThreadCommands", "$registerCommand", &[json!(id)], window, cx).unwrap();
+        }
+        workbench.commands.register("after", |_, _, _, _| panic!("stale clipboard consumed"));
+        workbench.execute_command_with_owner("test.outer", vec![json!({"webview": "preview"})], Some(Default::default()), window, cx)
+    });
+    cx.run_until_parked();
+    let message = host.try_iter().find(|call| call.method == "$executeContributedCommand").unwrap();
+    let context = message.args[1].clone();
+    let key = context[super::MENU_INVOCATION].as_str().unwrap().to_owned();
+    let forwarded = workbench.update_in(cx, |workbench, window, cx| {
+        let child = json!({"command": "test.inner", "args": context});
+        let nested = json!({"command": "runCommands", "args": {"commands": [child, "after"]}});
+        let batch = json!({"commands": [nested, "after"]});
+        workbench.execute_callback_command("runCommands", vec![batch], None, Some(key), window, cx)
+    });
+    cx.run_until_parked();
+    let child = host.try_iter().find(|call| call.method == "$executeContributedCommand").unwrap();
+    let copy = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.execute_forwarded_command("editor.action.clipboardCopyAction", vec![child.args[1].clone()], None, window, cx)
+    });
+    cx.run_until_parked();
+    let result = match copy {
+        Outcome::Ready(result) => result,
+        Outcome::Pending(mut reply) => reply.try_recv().unwrap().unwrap(),
+    };
+    assert_eq!(result, Err(super::missing_webview_error("copy")));
+    child.reply.unwrap().send(response).unwrap();
+    cx.run_until_parked();
+    let Outcome::Pending(mut reply) = forwarded else { panic!("expected batch") };
+    assert_eq!(reply.try_recv().unwrap(), Some(Err(super::missing_webview_error("copy"))));
+    message.reply.unwrap().send(Ok(Value::Null)).unwrap();
+    cx.run_until_parked();
+    drop(outer);
+}
+
+#[gpui::test]
 fn a_rethrown_nested_refusal_stops_enclosing_batches_through_the_host(cx: &mut TestAppContext) {
     let (workbench, cx, host) = workbench_with_host(cx);
     let id = "test.copyFromMenu";
@@ -443,6 +492,9 @@ fn a_callback_succeeding_after_a_caught_copy_refusal_stops_the_batch_unless_it_w
     for (fallback, external, resume) in [
         (None, false, false), (Some("before"), false, true), (Some("fallback"), false, true),
         (None, true, false), (Some("fallback"), true, false),
+        (Some("editor"), false, true),
+        #[cfg(target_os = "windows")]
+        (Some("a\r\nb\0c"), false, true),
     ] {
         calls.borrow_mut().clear();
         cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into())));
@@ -463,7 +515,20 @@ fn a_callback_succeeding_after_a_caught_copy_refusal_stops_the_batch_unless_it_w
         if let Some(text) = fallback {
             let key = message.args[1][super::MENU_INVOCATION].clone();
             workbench.update_in(cx, |workbench, window, cx| {
-                workbench.answer_host_request("MainThreadClipboard", "$writeText", &[json!(text), key], window, cx).unwrap();
+                if text == "editor" {
+                    let doc = crate::editor::TextDocument::untitled(Path::new("Untitled-1"), "before", None, &workbench.languages, &workbench.settings.lock().unwrap());
+                    workbench.editors.open(doc, false);
+                    window.focus(&workbench.editor_focus, cx);
+                    workbench.editors.active_mut().unwrap().select_all();
+                    workbench.answer_host_request("MainThreadCommands", "$executeCommand", &[json!(copy), json!([]), json!(false), key], window, cx).unwrap();
+                } else {
+                    workbench.answer_host_request("MainThreadClipboard", "$writeText", &[json!(text), key], window, cx).unwrap();
+                    // GPUI's test platform does not perform the Windows clipboard conversion.
+                    #[cfg(target_os = "windows")]
+                    if text == "a\r\nb\0c" {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string("a\nb c".into()));
+                    }
+                }
             });
         }
         if external {

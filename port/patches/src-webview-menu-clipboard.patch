@@ -23,6 +23,11 @@ diff --git a/src/vs/workbench/api/common/extHostCommands.ts b/src/vs/workbench/a
 
 +import { menuInvocation } from './extHostClipboard.js';
  import { validateConstraint } from '../../../base/common/types.js';
+@@ -225,3 +226,3 @@
+ 			try {
+-				const result = await this.#proxy.$executeCommand(id, hasBuffers ? new SerializableObjectWithBuffers(toArgs) : toArgs, retry);
++				const result = await this.#proxy.$executeCommand(id, hasBuffers ? new SerializableObjectWithBuffers(toArgs) : toArgs, retry, menuInvocation.getStore());
+ 				return revive<any>(result);
 @@ -329,3 +330,4 @@
  			args = args.map(arg => this._argumentProcessors.reduce((r, p) => p.processArgument(r, cmdHandler.extension), arg));
 -			return this._executeContributedCommand(id, args, true);
@@ -37,3 +42,8 @@ diff --git a/src/vs/workbench/api/common/extHost.protocol.ts b/src/vs/workbench/
 -	$writeText(value: string): Promise<void>;
 +	$writeText(value: string, menuInvocation?: string): Promise<void>;
  }
+@@ -158,3 +158,3 @@
+ 	$fireCommandActivationEvent(id: string): void;
+-	$executeCommand(id: string, args: unknown[] | SerializableObjectWithBuffers<unknown[]>, retry: boolean): Promise<unknown | undefined>;
++	$executeCommand(id: string, args: unknown[] | SerializableObjectWithBuffers<unknown[]>, retry: boolean, menuInvocation?: string): Promise<unknown | undefined>;
+ 	$getCommands(): Promise<string[]>;

@@ -714,8 +714,7 @@ impl Workbench {
         match command {
             "editor.action.clipboardCopyAction" | "editor.action.clipboardCutAction" if selected.is_empty() || password => return Some(Outcome::done()),
             "editor.action.clipboardCopyAction" | "editor.action.clipboardCutAction" => {
-                self.record_command_write(&selected);
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected));
+                self.write_command_clipboard(gpui::ClipboardItem::new_string(selected), cx);
             }
             _ => {}
         }

@@ -116,6 +116,7 @@ struct MenuInvocation {
     /// (extHostCommands.ts `_executeContributedCommand`), dropping the refusal's code.
     refused: Option<Value>,
     refusals: u64,
+    parent: Option<String>,
     /// The first refused Cut or Copy and the last fallback written by this callback since refusal.
     clipboard_refusal: Option<(Value, Option<String>)>,
 }
@@ -127,8 +128,22 @@ impl MenuInvocation {
     }
 }
 
+fn refusal_with_cause(mut refusal: Value, error: &Value) -> Value {
+    for field in ["message", "stack"] {
+        if let Some(value) = error.get(field) {
+            refusal[field] = value.clone();
+        }
+    }
+    refusal
+}
+
 fn is_menu_refusal(error: &Value) -> bool {
     error["code"] == "NoWebviewMenuTarget"
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn clipboard_write_completed(before: u32, after: u32) -> bool {
+    before != 0 && after != 0 && before != after
 }
 
 fn clipboard_output(text: &str) -> String {
@@ -170,6 +185,17 @@ pub fn is_position(value: &Value) -> bool {
 }
 
 impl Commands {
+    fn inherits_menu_context(&self, key: &str, source: &str) -> bool {
+        let mut current = self.menu_invocations.get(key);
+        while let Some(parent) = current.and_then(|call| call.parent.as_deref()) {
+            if source == parent {
+                return true;
+            }
+            current = self.menu_invocations.get(parent);
+        }
+        false
+    }
+
     /// The first refusal is the one a later clipboard step would have depended on.
     fn record_menu_refusal(&mut self, key: &str, error: &Value, copies: bool) {
         if let Some(call) = self.menu_invocations.get_mut(key) {
@@ -253,21 +279,36 @@ impl Workbench {
         self.execute_command_with_owner(id, args, None, window, cx)
     }
 
-    pub(crate) fn record_command_write(&mut self, text: &str) {
-        let Some(key) = self.commands.callback.as_ref() else { return };
-        if let Some((_, written)) = self.commands.menu_invocations.get_mut(key).and_then(|call| call.clipboard_refusal.as_mut()) {
-            *written = Some(clipboard_output(text));
-        }
+    pub(crate) fn write_command_clipboard(&mut self, item: gpui::ClipboardItem, cx: &gpui::App) {
+        let key = self.commands.callback.clone();
+        self.write_menu_clipboard(key.as_deref(), item, cx);
     }
 
-    pub(crate) fn record_menu_write(&mut self, key: &str, text: &str, window: &Window) {
-        let Some(call) = self.commands.menu_invocations.get(key) else { return };
-        if !self.is_current_host(call.host) || call.window != window.window_handle().window_id() {
+    pub(crate) fn write_menu_clipboard(&mut self, key: Option<&str>, item: gpui::ClipboardItem, cx: &gpui::App) {
+        let pending = key.and_then(|key| self.commands.menu_invocations.get_mut(key))
+            .and_then(|call| call.clipboard_refusal.as_mut());
+        let Some((_, written)) = pending else {
+            cx.write_to_clipboard(item);
+            return;
+        };
+        let text = item.text();
+        // GPUI returns no status if OpenClipboard fails. Equal text alone is not proof
+        // of a write. The deterministic test platform uses an in-memory clipboard.
+        #[cfg(target_os = "windows")]
+        let before = (!cx.is_test()).then(crate::webview::clipboard_sequence);
+        cx.write_to_clipboard(item);
+        #[cfg(target_os = "windows")]
+        if before.is_some_and(|seq| !clipboard_write_completed(seq, crate::webview::clipboard_sequence())) {
+            *written = None;
             return;
         }
-        if let Some((_, written)) = self.commands.menu_invocations.get_mut(key).and_then(|call| call.clipboard_refusal.as_mut()) {
-            *written = Some(clipboard_output(text));
-        }
+        *written = text.as_deref().map(clipboard_output);
+    }
+
+    pub(crate) fn menu_callback_valid(&self, key: &str, window: &Window) -> bool {
+        self.commands.menu_invocations.get(key).is_some_and(|call| {
+            self.is_current_host(call.host) && call.window == window.window_handle().window_id()
+        })
     }
 
     pub(crate) fn call_contributed_command(&mut self, id: &str, mut args: Vec<Value>, window: &Window, cx: &mut Context<Self>) -> Outcome {
@@ -282,7 +323,7 @@ impl Workbench {
             let key = crate::debug::generate_uuid();
             context.insert(MENU_INVOCATION.into(), json!(key));
             self.commands.menu_invocations.insert(key.clone(), MenuInvocation {
-                host: self.extension_host_starts, window: window.window_handle().window_id(), view_type, target: target.clone().deferred(), refused: None, refusals: 0, clipboard_refusal: None,
+                host: self.extension_host_starts, window: window.window_handle().window_id(), view_type, target: target.clone().deferred(), refused: None, refusals: 0, parent: None, clipboard_refusal: None,
             });
             Some(key)
         });
@@ -306,14 +347,7 @@ impl Workbench {
                 // One that caught a refused Cut or Copy and succeeded without writing the
                 // clipboard itself leaves later batch steps the old contents: stop them too.
                 let result = match (result, refused, unreplaced) {
-                    (Err(error), Some(mut refusal), _) if !is_menu_refusal(&error) => {
-                        for field in ["message", "stack"] {
-                            if let Some(value) = error.get(field) {
-                                refusal[field] = value.clone();
-                            }
-                        }
-                        Err(refusal)
-                    }
+                    (Err(error), Some(refusal), _) => Err(refusal_with_cause(refusal, &error)),
                     (Ok(_), _, Some(refusal)) => Err(refusal),
                     (result, _, _) => result,
                 };
@@ -331,9 +365,16 @@ impl Workbench {
 
     pub(crate) fn execute_callback_command(&mut self, id: &str, mut args: Vec<Value>, target: Option<WebviewCommandTarget>, callback: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         // Attribution is separate from target selection. An untagged Copy still follows focus.
-        let callback = callback.filter(|key| self.commands.menu_invocations.get(key).is_some_and(|call| {
-            self.is_current_host(call.host) && call.window == window.window_handle().window_id()
-        }));
+        let callback = callback.filter(|key| self.menu_callback_valid(key, window));
+        // Rebind only the context supplied by this batch's parent. An unrelated
+        // extension argument must never acquire a menu target.
+        if let Some(key) = &callback
+            && let Some(context) = args.first_mut().and_then(Value::as_object_mut)
+            && let Some(source) = context.get(MENU_INVOCATION).and_then(Value::as_str)
+            && self.commands.inherits_menu_context(key, source)
+        {
+            context.insert(MENU_INVOCATION.into(), json!(key));
+        }
         let mut invocation_key = None;
         let target = match target {
             None | Some(WebviewCommandTarget::ForwardedBatch) => {
@@ -479,7 +520,24 @@ impl Workbench {
                 WebviewCommandTarget::Page(page) | WebviewCommandTarget::DeferredPage(page) => WebviewCommandTarget::Batch(page),
                 other => other,
             });
-            let callback = workbench.commands.callback.clone();
+            // Concurrent runCommands calls from the same extension callback must not
+            // share refusal counters or credit each other with replacement writes.
+            let callback = workbench.commands.callback.clone().and_then(|parent| {
+                let call = workbench.commands.menu_invocations.get(&parent)?;
+                let key = crate::debug::generate_uuid();
+                // A batch started after a refusal can itself supply the fallback. Never
+                // inherit another batch's write or credit a refusal that happened later.
+                let inherited = call.clipboard_refusal.as_ref().map(|(error, _)| (error.clone(), None));
+                let version = call.refusals;
+                let child = MenuInvocation {
+                    host: call.host, window: call.window, view_type: call.view_type.clone(), target: call.target.clone(),
+                    refused: None, refusals: 0, parent: Some(parent), clipboard_refusal: inherited,
+                };
+                workbench.commands.menu_invocations.insert(key.clone(), child);
+                Some((key, version))
+            });
+            let cleanup = callback.clone();
+            let callback = callback.map(|(key, _)| key);
             cx.spawn_in(window, async move |workbench, cx| {
                 for (id, args) in commands {
                     let Ok((outcome, checkpoint)) = workbench.update_in(cx, |workbench, window, cx| {
@@ -502,8 +560,8 @@ impl Workbench {
                             if call.refusals == before {
                                 return None;
                             }
-                            if result.is_err() {
-                                return call.refused.clone();
+                            if let Err(error) = &result {
+                                return call.refused.clone().map(|refusal| refusal_with_cause(refusal, error));
                             }
                             call.unreplaced_output(cx)
                         });
@@ -532,7 +590,29 @@ impl Workbench {
                 let _ = sender.send(Ok(Value::Null));
             })
             .detach();
-            Outcome::Pending(receiver)
+            let Some((key, version)) = cleanup else { return Outcome::Pending(receiver) };
+            let (done, reply) = oneshot::channel();
+            cx.spawn(async move |workbench, cx| {
+                let result = receiver.await;
+                let _ = workbench.update(cx, |workbench, _| {
+                    let Some(call) = workbench.commands.menu_invocations.remove(&key) else { return };
+                    let Some(parent) = call.parent else { return };
+                    if let Ok(Err(error)) = &result && is_menu_refusal(error) {
+                        workbench.commands.record_menu_refusal(&parent, error, call.clipboard_refusal.is_some());
+                    } else if matches!(result, Ok(Ok(_)))
+                        && let Some((_, Some(text))) = call.clipboard_refusal
+                        && let Some(parent) = workbench.commands.menu_invocations.get_mut(&parent)
+                        && parent.refusals == version
+                        && let Some((_, written)) = &mut parent.clipboard_refusal
+                    {
+                        *written = Some(text);
+                    }
+                });
+                if let Ok(result) = result {
+                    let _ = done.send(result);
+                }
+            }).detach();
+            Outcome::Pending(reply)
         });
     }
 }

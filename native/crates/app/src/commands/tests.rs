@@ -366,6 +366,19 @@ fn forwarded_batches_propagate_a_rethrown_refusal(cx: &mut TestAppContext) {
     check_forwarded_refusal(cx, Err(super::error_value("Command 'Copy' resulted in an error")));
 }
 
+#[test]
+fn same_text_fallback_requires_a_completed_windows_write() {
+    assert!(!super::clipboard_write_completed(18, 18));
+    assert!(!super::clipboard_write_completed(0, 19));
+    assert!(!super::clipboard_write_completed(18, 0));
+    assert!(super::clipboard_write_completed(18, 19));
+}
+
+#[gpui::test]
+fn forwarded_refusal_preserves_the_child_failure(cx: &mut TestAppContext) {
+    check_forwarded_refusal(cx, Err(json!({"message": "Failed to save 'notes.txt'", "stack": "save at notes:42"})));
+}
+
 fn check_forwarded_refusal(cx: &mut TestAppContext, response: Result<Value, Value>) {
     let (workbench, cx, host) = workbench_with_host(cx);
     let outer = workbench.update_in(cx, |workbench, window, cx| {
@@ -379,6 +392,12 @@ fn check_forwarded_refusal(cx: &mut TestAppContext, response: Result<Value, Valu
     let message = host.try_iter().find(|call| call.method == "$executeContributedCommand").unwrap();
     let context = message.args[1].clone();
     let key = context[super::MENU_INVOCATION].as_str().unwrap().to_owned();
+    let sibling = workbench.update_in(cx, |workbench, window, cx| {
+        let batch = json!({"commands": [{"command": "test.inner", "args": context}]});
+        workbench.execute_callback_command("runCommands", vec![batch], None, Some(key.clone()), window, cx)
+    });
+    cx.run_until_parked();
+    let other = host.try_iter().find(|call| call.method == "$executeContributedCommand").unwrap();
     let forwarded = workbench.update_in(cx, |workbench, window, cx| {
         let child = json!({"command": "test.inner", "args": context});
         let nested = json!({"command": "runCommands", "args": {"commands": [child, "after"]}});
@@ -396,10 +415,20 @@ fn check_forwarded_refusal(cx: &mut TestAppContext, response: Result<Value, Valu
         Outcome::Pending(mut reply) => reply.try_recv().unwrap().unwrap(),
     };
     assert_eq!(result, Err(super::missing_webview_error("copy")));
+    assert_ne!(other.args[1][super::MENU_INVOCATION], child.args[1][super::MENU_INVOCATION]);
+    other.reply.unwrap().send(Ok(Value::Null)).unwrap();
+    cx.run_until_parked();
+    let Outcome::Pending(mut sibling) = sibling else { panic!("expected sibling batch") };
+    assert_eq!(sibling.try_recv().unwrap(), Some(Ok(Value::Null)));
+    let mut expected = super::missing_webview_error("copy");
+    if let Err(error) = &response {
+        expected["message"] = error["message"].clone();
+        expected["stack"] = error["stack"].clone();
+    }
     child.reply.unwrap().send(response).unwrap();
     cx.run_until_parked();
     let Outcome::Pending(mut reply) = forwarded else { panic!("expected batch") };
-    assert_eq!(reply.try_recv().unwrap(), Some(Err(super::missing_webview_error("copy"))));
+    assert_eq!(reply.try_recv().unwrap(), Some(Err(expected)));
     message.reply.unwrap().send(Ok(Value::Null)).unwrap();
     cx.run_until_parked();
     drop(outer);
@@ -492,7 +521,7 @@ fn a_callback_succeeding_after_a_caught_copy_refusal_stops_the_batch_unless_it_w
     for (fallback, external, resume) in [
         (None, false, false), (Some("before"), false, true), (Some("fallback"), false, true),
         (None, true, false), (Some("fallback"), true, false),
-        (Some("editor"), false, true),
+        (Some("editor"), false, true), (Some("editor batch"), false, true),
         #[cfg(target_os = "windows")]
         (Some("a\r\nb\0c"), false, true),
     ] {
@@ -514,12 +543,16 @@ fn a_callback_succeeding_after_a_caught_copy_refusal_stops_the_batch_unless_it_w
         // The callback catches the refusal; it may write the clipboard itself (env.clipboard.writeText).
         if let Some(text) = fallback {
             let key = message.args[1][super::MENU_INVOCATION].clone();
-            workbench.update_in(cx, |workbench, window, cx| {
-                if text == "editor" {
+            let nested = workbench.update_in(cx, |workbench, window, cx| {
+                if matches!(text, "editor" | "editor batch") {
                     let doc = crate::editor::TextDocument::untitled(Path::new("Untitled-1"), "before", None, &workbench.languages, &workbench.settings.lock().unwrap());
                     workbench.editors.open(doc, false);
                     window.focus(&workbench.editor_focus, cx);
                     workbench.editors.active_mut().unwrap().select_all();
+                    if text == "editor batch" {
+                        let batch = json!({"commands": [copy]});
+                        return Some(workbench.execute_callback_command("runCommands", vec![batch], None, key.as_str().map(str::to_owned), window, cx));
+                    }
                     workbench.answer_host_request("MainThreadCommands", "$executeCommand", &[json!(copy), json!([]), json!(false), key], window, cx).unwrap();
                 } else {
                     workbench.answer_host_request("MainThreadClipboard", "$writeText", &[json!(text), key], window, cx).unwrap();
@@ -529,7 +562,13 @@ fn a_callback_succeeding_after_a_caught_copy_refusal_stops_the_batch_unless_it_w
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string("a\nb c".into()));
                     }
                 }
+                None
             });
+            if let Some(outcome) = nested {
+                cx.run_until_parked();
+                let Outcome::Pending(mut reply) = outcome else { panic!("expected editor batch") };
+                assert_eq!(reply.try_recv().unwrap(), Some(Ok(Value::Null)));
+            }
         }
         if external {
             cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("unrelated".into())));

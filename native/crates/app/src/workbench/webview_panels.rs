@@ -1162,13 +1162,14 @@ impl Workbench {
             let (sender, receiver) = futures::channel::oneshot::channel();
             let command = command.to_owned();
             // A permanent region failure must not block the caller indefinitely.
+            let host = self.extension_host_starts;
             let sequence = webview::clipboard_sequence();
             let timeout = cx.background_executor().timer(std::time::Duration::from_secs(5));
             cx.spawn_in(window, async move |workbench, cx| {
                 use futures::future::{Either, select};
                 let result = match select(focus, Box::pin(timeout)).await {
                     Either::Left((Ok(_), _)) => workbench.update_in(cx, |workbench, window, cx| {
-                        if !clipboard_still_current(sequence, webview::clipboard_sequence()) {
+                        if !workbench.is_current_host(host) || !clipboard_still_current(sequence, webview::clipboard_sequence()) {
                             return None;
                         }
                         workbench.edit_webview_for_target(&command, &[], Some(&recovered_target), menu_authority, window, cx)

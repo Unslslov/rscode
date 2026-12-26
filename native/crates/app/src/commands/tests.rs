@@ -366,6 +366,31 @@ fn forwarded_batches_propagate_a_rethrown_refusal(cx: &mut TestAppContext) {
     check_forwarded_refusal(cx, Err(super::error_value("Command 'Copy' resulted in an error")));
 }
 
+#[gpui::test]
+fn a_dependent_paste_cannot_read_replacement_metadata(cx: &mut TestAppContext) {
+    let (workbench, cx, _host) = workbench_with_host(cx);
+    workbench.update_in(cx, |workbench, _, cx| {
+        let item = gpui::ClipboardItem::new_string("fallback".into());
+        let batch = super::BatchClipboard::default();
+        batch.replace(Some(item.clone()));
+        workbench.commands.batch_clipboard = Some(batch);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string_with_json_metadata("fallback".into(), json!({"foreign": true})));
+        assert!(workbench.batch_clipboard_changed(cx));
+        assert_eq!(workbench.command_clipboard(cx), Some(item));
+    });
+}
+
+#[test]
+fn failed_repeat_does_not_erase_a_successful_fallback() {
+    let item = gpui::ClipboardItem::new_string("fallback".into());
+    let mut written = None;
+    super::record_clipboard_output(&mut written, item.clone(), false);
+    assert!(written.is_none());
+    super::record_clipboard_output(&mut written, item.clone(), true);
+    super::record_clipboard_output(&mut written, item.clone(), false);
+    assert_eq!(written, Some(item));
+}
+
 #[test]
 fn same_text_fallback_requires_a_completed_windows_write() {
     assert!(!super::clipboard_write_completed(18, 18));
@@ -522,6 +547,7 @@ fn a_callback_succeeding_after_a_caught_copy_refusal_stops_the_batch_unless_it_w
         (None, false, false), (Some("before"), false, true), (Some("fallback"), false, true),
         (None, true, false), (Some("fallback"), true, false),
         (Some("editor"), false, true), (Some("editor batch"), false, true),
+        (Some("caught paste"), false, true), (Some("metadata"), true, false),
         #[cfg(target_os = "windows")]
         (Some("a\r\nb\0c"), false, true),
     ] {
@@ -570,8 +596,25 @@ fn a_callback_succeeding_after_a_caught_copy_refusal_stops_the_batch_unless_it_w
                 assert_eq!(reply.try_recv().unwrap(), Some(Ok(Value::Null)));
             }
         }
+        if fallback == Some("caught paste") {
+            let context = message.args[1].clone();
+            let key = context[super::MENU_INVOCATION].as_str().unwrap().to_owned();
+            let paste = workbench.update_in(cx, |workbench, window, cx| {
+                let child = json!({"command": "editor.action.clipboardPasteAction", "args": context});
+                let batch = json!({"commands": [child]});
+                workbench.execute_callback_command("runCommands", vec![batch], None, Some(key), window, cx)
+            });
+            cx.run_until_parked();
+            let Outcome::Pending(mut reply) = paste else { panic!("expected paste batch") };
+            assert_eq!(reply.try_recv().unwrap(), Some(Err(super::missing_webview_error("paste"))));
+        }
         if external {
-            cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("unrelated".into())));
+            let replacement = if fallback == Some("metadata") {
+                gpui::ClipboardItem::new_string_with_json_metadata("metadata".into(), json!({"isFromEmptySelection": true}))
+            } else {
+                gpui::ClipboardItem::new_string("unrelated".into())
+            };
+            cx.update(|_, cx| cx.write_to_clipboard(replacement));
         }
         message.reply.unwrap().send(Ok(Value::Null)).unwrap();
         cx.run_until_parked();

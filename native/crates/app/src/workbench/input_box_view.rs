@@ -718,7 +718,7 @@ impl Workbench {
             }
             _ => {}
         }
-        let pasted = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+        let pasted = self.command_clipboard(cx).and_then(|item| item.text()).unwrap_or_default();
         Some(self.edit_input_box(id, window, cx, |input| match command {
             "undo" => input.undo(false),
             "redo" => input.undo(true),

@@ -107,6 +107,8 @@ pub type Handler = Rc<dyn Fn(&mut Workbench, Vec<Value>, &mut Window, &mut Conte
 // type alone cannot distinguish multiple pages contributed by the same extension.
 const MENU_INVOCATION: &str = "$rscodeWebviewMenuInvocation";
 
+type BatchClipboard = Rc<std::cell::RefCell<Option<gpui::ClipboardItem>>>;
+
 struct MenuInvocation {
     host: u32,
     window: gpui::WindowId,
@@ -118,13 +120,21 @@ struct MenuInvocation {
     refusals: u64,
     parent: Option<String>,
     /// The first refused Cut or Copy and the last fallback written by this callback since refusal.
-    clipboard_refusal: Option<(Value, Option<String>)>,
+    clipboard_refusal: Option<(Value, Option<gpui::ClipboardItem>)>,
+    /// A child can inherit the obligation to supply output without refusing a copy itself.
+    refused_copy: bool,
 }
 
 impl MenuInvocation {
     fn unreplaced_output(&self, cx: &gpui::App) -> Option<Value> {
         let (error, written) = self.clipboard_refusal.as_ref()?;
-        (written.is_none() || *written != clipboard_text(cx)).then(|| error.clone())
+        (written.is_none() || *written != cx.read_from_clipboard()).then(|| error.clone())
+    }
+
+    fn keep_output(&self, batch: Option<&BatchClipboard>) {
+        if let (Some(batch), Some((_, Some(item)))) = (batch, &self.clipboard_refusal) {
+            batch.replace(Some(item.clone()));
+        }
     }
 }
 
@@ -154,8 +164,16 @@ fn clipboard_output(text: &str) -> String {
     text.to_owned()
 }
 
-fn clipboard_text(cx: &gpui::App) -> Option<String> {
-    cx.read_from_clipboard().and_then(|item| item.text())
+fn record_clipboard_output(written: &mut Option<gpui::ClipboardItem>, mut item: gpui::ClipboardItem, completed: bool) {
+    if !completed {
+        return;
+    }
+    for entry in &mut item.entries {
+        if let gpui::ClipboardEntry::String(string) = entry {
+            string.text = clipboard_output(&string.text);
+        }
+    }
+    *written = Some(item);
 }
 
 /// Registrations of one id stack: the newest runs, and removing it brings back the one under it.
@@ -166,6 +184,7 @@ pub struct Commands {
     menu_invocations: BTreeMap<String, MenuInvocation>,
     /// Only installed while the handler runs. A batch captures its own copy across awaits.
     callback: Option<String>,
+    batch_clipboard: Option<BatchClipboard>,
 }
 
 /// What `registerCommand` returns: disposing it removes that one registration, wherever it sits in its id's stack.
@@ -202,6 +221,7 @@ impl Commands {
             call.refusals += 1;
             call.refused.get_or_insert_with(|| error.clone());
             if copies {
+                call.refused_copy = true;
                 call.clipboard_refusal.get_or_insert_with(|| (error.clone(), None)).1 = None;
             }
         }
@@ -279,6 +299,17 @@ impl Workbench {
         self.execute_command_with_owner(id, args, None, window, cx)
     }
 
+    pub(crate) fn batch_clipboard_changed(&self, cx: &gpui::App) -> bool {
+        self.commands.batch_clipboard.as_ref().is_some_and(|batch| {
+            batch.borrow().as_ref().is_some_and(|item| cx.read_from_clipboard().as_ref() != Some(item))
+        })
+    }
+
+    /// Paste providers must see the verified item, including its original metadata and paths.
+    pub(crate) fn command_clipboard(&self, cx: &gpui::App) -> Option<gpui::ClipboardItem> {
+        self.commands.batch_clipboard.as_ref().and_then(|batch| batch.borrow().clone()).or_else(|| cx.read_from_clipboard())
+    }
+
     pub(crate) fn write_command_clipboard(&mut self, item: gpui::ClipboardItem, cx: &gpui::App) {
         let key = self.commands.callback.clone();
         self.write_menu_clipboard(key.as_deref(), item, cx);
@@ -291,18 +322,17 @@ impl Workbench {
             cx.write_to_clipboard(item);
             return;
         };
-        let text = item.text();
+        let output = item.clone();
         // GPUI returns no status if OpenClipboard fails. Equal text alone is not proof
         // of a write. The deterministic test platform uses an in-memory clipboard.
         #[cfg(target_os = "windows")]
         let before = (!cx.is_test()).then(crate::webview::clipboard_sequence);
         cx.write_to_clipboard(item);
         #[cfg(target_os = "windows")]
-        if before.is_some_and(|seq| !clipboard_write_completed(seq, crate::webview::clipboard_sequence())) {
-            *written = None;
-            return;
-        }
-        *written = text.as_deref().map(clipboard_output);
+        let completed = before.is_none_or(|seq| clipboard_write_completed(seq, crate::webview::clipboard_sequence()));
+        #[cfg(not(target_os = "windows"))]
+        let completed = true;
+        record_clipboard_output(written, output, completed);
     }
 
     pub(crate) fn menu_callback_valid(&self, key: &str, window: &Window) -> bool {
@@ -323,7 +353,7 @@ impl Workbench {
             let key = crate::debug::generate_uuid();
             context.insert(MENU_INVOCATION.into(), json!(key));
             self.commands.menu_invocations.insert(key.clone(), MenuInvocation {
-                host: self.extension_host_starts, window: window.window_handle().window_id(), view_type, target: target.clone().deferred(), refused: None, refusals: 0, parent: None, clipboard_refusal: None,
+                host: self.extension_host_starts, window: window.window_handle().window_id(), view_type, target: target.clone().deferred(), refused: None, refusals: 0, parent: None, clipboard_refusal: None, refused_copy: false,
             });
             Some(key)
         });
@@ -331,6 +361,7 @@ impl Workbench {
         call_args.extend(args);
         let reply = self.host.call("ExtHostCommands", "$executeContributedCommand", call_args);
         let Some(key) = invocation else { return Outcome::Pending(reply) };
+        let batch = self.commands.batch_clipboard.clone();
         let (sender, receiver) = oneshot::channel();
         cx.spawn(async move |workbench, cx| {
             let result = reply.await;
@@ -339,6 +370,9 @@ impl Workbench {
                 // A write by another command cannot satisfy this refusal. Also check that
                 // the callback's output has not been overwritten before the batch resumes.
                 let unreplaced = if in_batch { call.unreplaced_output(cx) } else { None };
+                if in_batch && unreplaced.is_none() && matches!(result, Ok(Ok(_))) {
+                    call.keep_output(batch.as_ref());
+                }
                 Some((call.refused, unreplaced))
             }).ok().flatten().unwrap_or_default();
             if let Ok(result) = result {
@@ -437,6 +471,7 @@ impl Workbench {
     }
 
     fn execute_scoped_command(&mut self, id: &str, args: Vec<Value>, (owner, callback): (Option<WebviewCommandTarget>, Option<String>), window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        let batch = self.commands.batch_clipboard.clone();
         self.welcome_command_executed(id);
         self.record_terminal_command(id);
         let side = self.leave_side_group_for(id);
@@ -446,7 +481,7 @@ impl Workbench {
         // there would run a key's command after the keys typed behind it.
         let run_now = !self.host.activation_events.contains(&event) || activation.clone().now_or_never().is_some() || !self.host.installed_extensions_registered;
         if let Some(handler) = self.commands.get(id).filter(|_| run_now) {
-            let outcome = self.run_handler(id, &handler, args, (owner, callback), window, cx);
+            let outcome = self.run_handler(id, &handler, args, (owner, callback, batch), window, cx);
             if let Some(side) = side {
                 self.return_to_side_group(side);
             }
@@ -464,7 +499,7 @@ impl Workbench {
             }
             let outcome = workbench.update_in(cx, |workbench, window, cx| match workbench.commands.get(&id) {
                 _ if !workbench.is_current_host(start) => Outcome::error("Canceled"),
-                Some(handler) => workbench.run_handler(&id, &handler, args, (owner, callback), window, cx),
+                Some(handler) => workbench.run_handler(&id, &handler, args, (owner, callback, batch), window, cx),
                 None => Outcome::error(format!("command '{id}' not found")),
             });
             let result = match outcome {
@@ -479,14 +514,16 @@ impl Workbench {
     }
 
     /// Runs a command's handler; the multi-cursor commands then announce the cursors they added.
-    fn run_handler(&mut self, id: &str, handler: &Handler, args: Vec<Value>, (owner, callback): (Option<WebviewCommandTarget>, Option<String>), window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+    fn run_handler(&mut self, id: &str, handler: &Handler, args: Vec<Value>, (owner, callback, batch): (Option<WebviewCommandTarget>, Option<String>, Option<BatchClipboard>), window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let announced = crate::editor::ANNOUNCES_CURSOR_CHANGE.contains(&id);
         let before = self.editors.active().filter(|_| announced).map(|editor| editor.selections.clone());
         #[cfg(target_os = "windows")]
         let batch_focus = matches!(&owner, Some(WebviewCommandTarget::Batch(_))).then(|| window.focused(cx));
         let previous = std::mem::replace(&mut self.webview_panels.context_menu_panel, owner);
         let previous_callback = std::mem::replace(&mut self.commands.callback, callback);
+        let previous_batch = std::mem::replace(&mut self.commands.batch_clipboard, batch);
         let outcome = handler(self, args, window, cx);
+        self.commands.batch_clipboard = previous_batch;
         self.commands.callback = previous_callback;
         self.webview_panels.context_menu_panel = previous;
         #[cfg(target_os = "windows")]
@@ -531,21 +568,32 @@ impl Workbench {
                 let version = call.refusals;
                 let child = MenuInvocation {
                     host: call.host, window: call.window, view_type: call.view_type.clone(), target: call.target.clone(),
-                    refused: None, refusals: 0, parent: Some(parent), clipboard_refusal: inherited,
+                    refused: None, refusals: 0, parent: Some(parent), clipboard_refusal: inherited, refused_copy: false,
                 };
                 workbench.commands.menu_invocations.insert(key.clone(), child);
                 Some((key, version))
             });
+            let batch = workbench.commands.batch_clipboard.clone().unwrap_or_default();
+            if let Some(key) = &workbench.commands.callback
+                && let Some(call) = workbench.commands.menu_invocations.get(key)
+            {
+                call.keep_output(Some(&batch));
+            }
             let cleanup = callback.clone();
             let callback = callback.map(|(key, _)| key);
             cx.spawn_in(window, async move |workbench, cx| {
                 for (id, args) in commands {
                     let Ok((outcome, checkpoint)) = workbench.update_in(cx, |workbench, window, cx| {
                         let checkpoint = callback.as_ref().and_then(|key| workbench.commands.menu_invocations.get(key)).map(|call| call.refusals);
+                        if matches!(clipboard_command(&id), Some("cut" | "copy")) {
+                            batch.take();
+                        }
+                        let previous = workbench.commands.batch_clipboard.replace(batch.clone());
                         let outcome = match &owner {
                             None => workbench.execute_command(&id, args, window, cx),
                             Some(_) => workbench.execute_callback_command(&id, args, owner.clone(), callback.clone(), window, cx),
                         };
+                        workbench.commands.batch_clipboard = previous;
                         (outcome, checkpoint)
                     }) else { return };
                     let result = match outcome {
@@ -563,7 +611,11 @@ impl Workbench {
                             if let Err(error) = &result {
                                 return call.refused.clone().map(|refusal| refusal_with_cause(refusal, error));
                             }
-                            call.unreplaced_output(cx)
+                            let failure = call.unreplaced_output(cx);
+                            if failure.is_none() {
+                                call.keep_output(Some(&batch));
+                            }
+                            failure
                         });
                         match failure {
                             Ok(Some(error)) => { let _ = sender.send(Err(error)); return; }
@@ -594,18 +646,19 @@ impl Workbench {
             let (done, reply) = oneshot::channel();
             cx.spawn(async move |workbench, cx| {
                 let result = receiver.await;
-                let _ = workbench.update(cx, |workbench, _| {
+                let _ = workbench.update(cx, |workbench, cx| {
                     let Some(call) = workbench.commands.menu_invocations.remove(&key) else { return };
-                    let Some(parent) = call.parent else { return };
+                    let Some(parent) = call.parent.as_deref() else { return };
                     if let Ok(Err(error)) = &result && is_menu_refusal(error) {
-                        workbench.commands.record_menu_refusal(&parent, error, call.clipboard_refusal.is_some());
+                        let missing_copy = call.refused_copy && call.unreplaced_output(cx).is_some();
+                        workbench.commands.record_menu_refusal(parent, error, missing_copy);
                     } else if matches!(result, Ok(Ok(_)))
-                        && let Some((_, Some(text))) = call.clipboard_refusal
-                        && let Some(parent) = workbench.commands.menu_invocations.get_mut(&parent)
+                        && let Some((_, Some(item))) = call.clipboard_refusal
+                        && let Some(parent) = workbench.commands.menu_invocations.get_mut(parent)
                         && parent.refusals == version
                         && let Some((_, written)) = &mut parent.clipboard_refusal
                     {
-                        *written = Some(text);
+                        *written = Some(item);
                     }
                 });
                 if let Ok(result) = result {

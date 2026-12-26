@@ -443,7 +443,7 @@ impl Workbench {
             if workbench.edit_blocked(true, cx) {
                 return Outcome::done();
             }
-            let Some((text, metadata, files)) = super::paste_edits::clipboard_contents(cx) else { return Outcome::done() };
+            let Some((text, metadata, files)) = workbench.command_clipboard(cx).and_then(super::paste_edits::item_contents) else { return Outcome::done() };
             if workbench.try_paste_with_providers(&text, &metadata, &files, window, cx) {
                 return Outcome::done();
             }

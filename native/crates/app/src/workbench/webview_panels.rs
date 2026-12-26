@@ -805,7 +805,11 @@ impl Workbench {
                 #[cfg(target_os = "windows")]
                 let Some(document_generation) = data["rscodeDocumentGeneration"].as_u64().filter(|generation| *generation == panel.document_generation) else { return };
                 #[cfg(not(target_os = "windows"))]
-                let document_generation = panel.document_generation;
+                let document_generation = data["rscodeDocumentGeneration"].as_u64().unwrap_or(panel.document_generation);
+                #[cfg(not(target_os = "windows"))]
+                if document_generation != panel.document_generation {
+                    return;
+                }
                 // webviewElement.ts: the menu at the press, with the `data-vscode-context` keys and the webview id.
                 let (view_type, origin) = (panel.view_type.clone(), panel.bounds.get().origin);
                 let mut context = self.key_context(window);
@@ -1114,6 +1118,10 @@ impl Workbench {
     pub(super) fn run_in_webview(&mut self, command: &str, args: &[Value], window: &mut Window, cx: &mut Context<Self>) -> Option<Outcome> {
         let target = self.webview_panels.context_menu_panel.clone();
         let clipboard = matches!(command, "cut" | "copy" | "paste");
+        // Native paste reads the system clipboard. Refuse a replacement before dispatch.
+        if command == "paste" && self.batch_clipboard_changed(cx) {
+            return Some(Outcome::Ready(Err(crate::commands::missing_webview_error(command))));
+        }
         // An untagged batch child asked for focus-based routing: the menu's own focus
         // return grants authority only to the menu's direct edits and tagged children.
         let menu_authority = !(matches!(target, Some(WebviewCommandTarget::Batch(_))) && !args.first().is_some_and(|arg| arg.get("webview").is_some()));
@@ -1210,8 +1218,11 @@ impl Workbench {
                 return None;
             }
             let (Some(index), Some(page)) = (index, page) else { return unavailable() };
+            if !owner.matches_document(&panels[index]) {
+                return unavailable();
+            }
             #[cfg(target_os = "windows")]
-            if !owner.matches_document(&panels[index]) || page.view().menu_blocks_input() {
+            if page.view().menu_blocks_input() {
                 return unavailable();
             }
             if !matches!(target, WebviewCommandTarget::Page(_)) {
@@ -1567,7 +1578,6 @@ pub(super) fn over_webviews(overlay: impl IntoElement) -> gpui::AnyElement {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn content_refresh_invalidates_a_waiting_menu_edit() {
         let mut panel = WebviewPanel::new("panel".into(), WEBVIEW_PANEL_SCHEME.into(), PathBuf::new(), "test", String::new(), &Value::Null, Value::Null, false, None);

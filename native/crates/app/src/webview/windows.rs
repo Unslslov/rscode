@@ -330,7 +330,7 @@ impl Native {
 
 // A dependent paste must not ask the browser to read the live clipboard later.
 // Only confirm an editable target that actually consumed the supplied text.
-const INSERT_VERIFIED_TEXT: &str = r#"((text, generation) => {
+const INSERT_VERIFIED_TEXT: &str = r#"((text, generation, issued, expires) => {
   const frame = document.getElementById('active-frame');
   if (!frame || frame.dataset.rscodeDocumentGeneration !== String(generation)) return false;
   const doc = frame.contentDocument;
@@ -339,30 +339,51 @@ const INSERT_VERIFIED_TEXT: &str = r#"((text, generation) => {
   while (target?.shadowRoot?.activeElement) target = target.shadowRoot.activeElement;
   if (!target || target.disabled || target.readOnly ||
       !(target.isContentEditable || target.tagName === 'TEXTAREA' || target.tagName === 'INPUT')) return false;
-  let inserted = false;
-  const observe = event => { inserted = event.isTrusted && event.data === text; };
-  target.addEventListener('input', observe, true);
-  try {
-    return doc.execCommand('insertText', false, text) && inserted;
-  } finally {
-    target.removeEventListener('input', observe, true);
+  const field = !target.isContentEditable;
+  const before = field ? target.value : target.textContent;
+  const start = target.selectionStart, end = target.selectionEnd;
+  let expected = field && start != null ? before.slice(0, start) + text + before.slice(end) : null;
+  if (!field) {
+    const selection = doc.getSelection();
+    if (selection?.rangeCount !== 1) return false;
+    const range = selection.getRangeAt(0);
+    if (!target.contains(range.commonAncestorContainer)) return false;
+    const left = doc.createRange(), right = doc.createRange();
+    left.selectNodeContents(target);
+    left.setEnd(range.startContainer, range.startOffset);
+    right.selectNodeContents(target);
+    right.setStart(range.endContainer, range.endOffset);
+    expected = left.toString() + text + right.toString();
   }
+  // Date.now and SystemTime both use Unix milliseconds on this machine. Fail
+  // closed on clock rollback and check again just before the synchronous edit.
+  const now = Date.now();
+  if (now < issued || now >= expires || performance.timeOrigin + performance.now() >= expires) return false;
+  const accepted = doc.execCommand('insertText', false, text);
+  const after = field ? target.value : target.textContent;
+  if (expected !== null && after === expected &&
+      (after !== before || (start !== end && target.selectionStart === target.selectionEnd))) return true;
+  // A transformed edit or missing acknowledgement is not proof of a refusal.
+  return !accepted && before === after ? false : null;
 })"#;
 
 impl Webview {
-    pub(crate) fn paste_verified_text(&self, text: &str) -> futures::channel::oneshot::Receiver<bool> {
-        let (sender, receiver) = futures::channel::oneshot::channel();
+    pub(crate) fn paste_verified_text(&self, text: &str, limit: std::time::Duration) -> Option<futures::channel::oneshot::Receiver<Option<bool>>> {
+        let webview = self.native.host.webview.borrow().clone()?;
+        let generation = self.native.document_generation?;
         self.native.take_keyboard();
-        let Some(webview) = self.native.host.webview.borrow().clone() else { return receiver };
-        let Some(generation) = self.native.document_generation else { return receiver };
-        let script = format!("{INSERT_VERIFIED_TEXT}({}, {generation})", serde_json::json!(text));
+        let issued = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+        let expires = issued + limit.as_millis();
+        let script = format!("{INSERT_VERIFIED_TEXT}({}, {generation}, {issued}, {expires})", serde_json::json!(text));
+        let (sender, receiver) = futures::channel::oneshot::channel();
         let completed = ExecuteScriptCompletedHandler::create(Box::new(move |status, result| {
-            let _ = sender.send(status.is_ok() && result == "true");
+            let confirmed = status.ok().and_then(|_| result.parse::<bool>().ok());
+            let _ = sender.send(confirmed);
             Ok(())
         }));
         // SAFETY: the WebView2 interface is live on its UI thread. The handler owns its sender.
-        let _ = unsafe { webview.ExecuteScript(&HSTRING::from(script), &completed) };
-        receiver
+        unsafe { webview.ExecuteScript(&HSTRING::from(script), &completed) }.ok()?;
+        Some(receiver)
     }
 }
 

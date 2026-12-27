@@ -140,6 +140,12 @@ impl MenuInvocation {
 }
 
 fn refusal_with_cause(mut refusal: Value, error: &Value) -> Value {
+    if unconfirmed_paste(error) {
+        return error.clone();
+    }
+    if unconfirmed_paste(&refusal) {
+        return refusal;
+    }
     for field in ["message", "stack"] {
         if let Some(value) = error.get(field) {
             refusal[field] = value.clone();
@@ -149,7 +155,11 @@ fn refusal_with_cause(mut refusal: Value, error: &Value) -> Value {
 }
 
 fn is_menu_refusal(error: &Value) -> bool {
-    error["code"] == "NoWebviewMenuTarget"
+    matches!(error["code"].as_str(), Some("NoWebviewMenuTarget" | "WebviewPasteUnconfirmed"))
+}
+
+fn unconfirmed_paste(error: &Value) -> bool {
+    error["code"] == "WebviewPasteUnconfirmed"
 }
 
 #[cfg(any(test, target_os = "windows"))]
@@ -165,16 +175,20 @@ fn clipboard_output(text: &str) -> String {
     text.to_owned()
 }
 
-fn record_clipboard_output(written: &mut Option<gpui::ClipboardItem>, mut item: gpui::ClipboardItem, completed: bool) {
-    if !completed {
-        return;
-    }
+fn normalized_item(mut item: gpui::ClipboardItem) -> gpui::ClipboardItem {
     for entry in &mut item.entries {
         if let gpui::ClipboardEntry::String(string) = entry {
             string.text = clipboard_output(&string.text);
         }
     }
-    *written = Some(item);
+    item
+}
+
+fn record_clipboard_output(written: &mut Option<gpui::ClipboardItem>, item: gpui::ClipboardItem, completed: bool, live: Option<&gpui::ClipboardItem>) {
+    // EmptyClipboard advances the Windows sequence even if SetClipboardData fails.
+    if completed && live == Some(&item) {
+        *written = Some(item);
+    }
 }
 
 /// Registrations of one id stack: the newest runs, and removing it brings back the one under it.
@@ -220,7 +234,11 @@ impl Commands {
     fn record_menu_refusal(&mut self, key: &str, error: &Value, copies: bool) {
         if let Some(call) = self.menu_invocations.get_mut(key) {
             call.refusals += 1;
-            call.refused.get_or_insert_with(|| error.clone());
+            if unconfirmed_paste(error) {
+                call.refused = Some(error.clone());
+            } else {
+                call.refused.get_or_insert_with(|| error.clone());
+            }
             if copies {
                 call.refused_copy = true;
                 call.clipboard_refusal.get_or_insert_with(|| (error.clone(), None)).1 = None;
@@ -304,12 +322,6 @@ impl Workbench {
         self.commands.batch_clipboard.clone()
     }
 
-    pub(crate) fn batch_clipboard_changed(&self, cx: &gpui::App) -> bool {
-        self.commands.batch_clipboard.as_ref().is_some_and(|batch| {
-            batch.borrow().as_ref().is_some_and(|item| cx.read_from_clipboard().as_ref() != Some(item))
-        })
-    }
-
     /// Paste providers must see the verified item, including its original metadata and paths.
     pub(crate) fn command_clipboard(&self, cx: &gpui::App) -> Option<gpui::ClipboardItem> {
         self.commands.batch_clipboard.as_ref().and_then(|batch| batch.borrow().clone()).or_else(|| cx.read_from_clipboard())
@@ -331,7 +343,7 @@ impl Workbench {
             cx.write_to_clipboard(item);
             return;
         }
-        let output = item.clone();
+        let output = normalized_item(item.clone());
         // GPUI returns no status if OpenClipboard fails. Equal text alone is not proof
         // of a write. The deterministic test platform uses an in-memory clipboard.
         #[cfg(target_os = "windows")]
@@ -341,11 +353,15 @@ impl Workbench {
         let completed = before.is_none_or(|seq| clipboard_write_completed(seq, crate::webview::clipboard_sequence()));
         #[cfg(not(target_os = "windows"))]
         let completed = true;
+        let live = if completed { cx.read_from_clipboard() } else { None };
+        // The GPUI test clipboard lacks the Windows line-ending conversion.
+        #[cfg(target_os = "windows")]
+        let live = if cx.is_test() { live.map(normalized_item) } else { live };
         if let Some(batch) = batch {
-            record_clipboard_output(&mut batch.borrow_mut(), output.clone(), completed);
+            record_clipboard_output(&mut batch.borrow_mut(), output.clone(), completed, live.as_ref());
         }
         if let Some((_, written)) = pending {
-            record_clipboard_output(written, output, completed);
+            record_clipboard_output(written, output, completed, live.as_ref());
         }
     }
 
@@ -397,6 +413,7 @@ impl Workbench {
                 // clipboard itself leaves later batch steps the old contents: stop them too.
                 let result = match (result, refused, unreplaced) {
                     (Err(error), Some(refusal), _) => Err(refusal_with_cause(refusal, &error)),
+                    (Ok(_), Some(error), _) if unconfirmed_paste(&error) => Err(error),
                     (Ok(_), _, Some(refusal)) => Err(refusal),
                     (result, _, _) => result,
                 };
@@ -624,6 +641,9 @@ impl Workbench {
                             if let Err(error) = &result {
                                 return call.refused.clone().map(|refusal| refusal_with_cause(refusal, error));
                             }
+                            if call.refused.as_ref().is_some_and(unconfirmed_paste) {
+                                return call.refused.clone();
+                            }
                             let failure = call.unreplaced_output(cx);
                             if failure.is_none() {
                                 call.keep_output(Some(&batch));
@@ -641,7 +661,7 @@ impl Workbench {
                         // every enclosing batch and report the failure once at the caller,
                         // whichever child refused: a contributed command can rethrow it
                         // after a nested executeCommand, or after recovery expired.
-                        if error["code"] == "NoWebviewMenuTarget" {
+                        if is_menu_refusal(&error) {
                             let _ = sender.send(Err(error));
                             return;
                         }

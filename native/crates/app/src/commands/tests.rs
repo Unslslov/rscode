@@ -404,14 +404,20 @@ fn check_highlighted_copy(cx: &mut TestAppContext, paste: &str) {
 #[gpui::test]
 fn a_dependent_paste_cannot_read_replacement_metadata(cx: &mut TestAppContext) {
     let (workbench, cx, _host) = workbench_with_host(cx);
-    workbench.update_in(cx, |workbench, _, cx| {
+    workbench.update_in(cx, |workbench, window, cx| {
+        let doc = crate::editor::TextDocument::untitled(Path::new("Untitled-1"), "", None, &workbench.languages, &workbench.settings.lock().unwrap());
+        workbench.editors.open(doc, false);
+        window.focus(&workbench.editor_focus, cx);
         let item = gpui::ClipboardItem::new_string("fallback".into());
         let batch = super::BatchClipboard::default();
         batch.replace(Some(item.clone()));
         workbench.commands.batch_clipboard = Some(batch);
         cx.write_to_clipboard(gpui::ClipboardItem::new_string_with_json_metadata("fallback".into(), json!({"foreign": true})));
-        assert!(workbench.batch_clipboard_changed(cx));
+        assert_ne!(cx.read_from_clipboard(), Some(item.clone()));
         assert_eq!(workbench.command_clipboard(cx), Some(item));
+        let result = workbench.execute_command("editor.action.clipboardPasteAction", vec![], window, cx);
+        assert!(matches!(result, Outcome::Ready(Ok(_))));
+        assert_eq!(workbench.editors.active().unwrap().document().lines.join("\n"), "fallback");
     });
 }
 
@@ -419,11 +425,33 @@ fn a_dependent_paste_cannot_read_replacement_metadata(cx: &mut TestAppContext) {
 fn failed_repeat_does_not_erase_a_successful_fallback() {
     let item = gpui::ClipboardItem::new_string("fallback".into());
     let mut written = None;
-    super::record_clipboard_output(&mut written, item.clone(), false);
+    super::record_clipboard_output(&mut written, item.clone(), false, Some(&item));
     assert!(written.is_none());
-    super::record_clipboard_output(&mut written, item.clone(), true);
-    super::record_clipboard_output(&mut written, item.clone(), false);
+    super::record_clipboard_output(&mut written, item.clone(), true, Some(&item));
+    super::record_clipboard_output(&mut written, item.clone(), false, None);
     assert_eq!(written, Some(item));
+}
+
+#[gpui::test]
+fn paste_as_text_cannot_consume_a_write_that_only_cleared_the_clipboard(cx: &mut TestAppContext) {
+    let (workbench, cx, _host) = workbench_with_host(cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        let doc = crate::editor::TextDocument::untitled(Path::new("Untitled-1"), "", None, &workbench.languages, &workbench.settings.lock().unwrap());
+        workbench.editors.open(doc, false);
+        window.focus(&workbench.editor_focus, cx);
+        let batch = super::BatchClipboard::default();
+        let fallback = gpui::ClipboardItem::new_string("fallback".into());
+        batch.replace(Some(fallback.clone()));
+        let failed = gpui::ClipboardItem::new_string("unpublished".into());
+        super::record_clipboard_output(&mut batch.borrow_mut(), failed, super::clipboard_write_completed(18, 19), None);
+        workbench.commands.batch_clipboard = Some(batch);
+        assert_eq!(workbench.command_clipboard(cx), Some(fallback));
+        drop(workbench.execute_command("editor.action.pasteAsText", vec![], window, cx));
+    });
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, _, _| {
+        assert_eq!(workbench.editors.active().unwrap().document().lines.join("\n"), "fallback");
+    });
 }
 
 #[test]

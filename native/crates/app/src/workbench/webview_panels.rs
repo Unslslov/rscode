@@ -40,26 +40,37 @@ fn dispatch_page_edit(page: &mut Webview, command: &str, retained: Option<crate:
     if matches!(command, "cut" | "copy") && let Some(batch) = &retained {
         batch.take();
     }
+    // Only the native page needs this gate. Editors and inputs use the captured item.
+    let item = retained.and_then(|batch| batch.borrow().clone());
+    if command == "paste" && item.is_some() && cx.read_from_clipboard() != item {
+        return Outcome::Ready(Err(crate::commands::missing_webview_error("paste")));
+    }
     #[cfg(target_os = "windows")]
-    if command == "paste" && let Some(item) = retained.and_then(|batch| batch.borrow().clone()) {
+    if command == "paste" && let Some(item) = item {
         use futures::future::{Either, select};
         let [gpui::ClipboardEntry::String(text)] = item.entries() else {
             return Outcome::Ready(Err(crate::commands::missing_webview_error("paste")));
         };
-        let confirmation = page.paste_verified_text(text.text());
-        let timeout = cx.background_executor().timer(std::time::Duration::from_secs(5));
+        let limit = std::time::Duration::from_secs(5);
+        let Some(confirmation) = page.paste_verified_text(text.text(), limit) else {
+            return Outcome::Ready(Err(crate::commands::missing_webview_error("paste")));
+        };
+        let timeout = cx.background_executor().timer(limit);
         let (sender, receiver) = futures::channel::oneshot::channel();
         cx.background_executor().spawn(async move {
             let result = match select(confirmation, Box::pin(timeout)).await {
-                Either::Left((Ok(true), _)) => Ok(Value::Null),
-                _ => Err(crate::commands::missing_webview_error("paste")),
+                Either::Left((Ok(Some(true)), _)) => Ok(Value::Null),
+                Either::Left((Ok(Some(false)), _)) => Err(crate::commands::missing_webview_error("paste")),
+                _ => {
+                    let mut error = crate::commands::error_value("WebView2 did not confirm the paste. Check the destination before retrying.");
+                    error["code"] = json!("WebviewPasteUnconfirmed");
+                    Err(error)
+                }
             };
             let _ = sender.send(result);
         }).detach();
         return Outcome::Pending(receiver);
     }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (retained, cx);
     page.edit_command(command);
     Outcome::done()
 }
@@ -1148,10 +1159,6 @@ impl Workbench {
     pub(super) fn run_in_webview(&mut self, command: &str, args: &[Value], window: &mut Window, cx: &mut Context<Self>) -> Option<Outcome> {
         let target = self.webview_panels.context_menu_panel.clone();
         let clipboard = matches!(command, "cut" | "copy" | "paste");
-        // Native paste reads the system clipboard. Refuse a replacement before dispatch.
-        if command == "paste" && self.batch_clipboard_changed(cx) {
-            return Some(Outcome::Ready(Err(crate::commands::missing_webview_error(command))));
-        }
         let retained = self.batch_clipboard();
         // An untagged batch child asked for focus-based routing: the menu's own focus
         // return grants authority only to the menu's direct edits and tagged children.

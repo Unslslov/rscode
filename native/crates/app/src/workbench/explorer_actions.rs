@@ -858,10 +858,14 @@ impl Workbench {
 
     /// `copyFileHandler` and `cutFileHandler`: `setToCopy` with the selection.
     fn copy_explorer_items(&mut self, cut: bool, cx: &mut Context<Self>) -> Outcome {
+        let batch = self.batch_clipboard();
         let Some(tree) = self.folder.as_mut() else { return Outcome::done() };
         let stats = tree.context(true, false);
         if !stats.is_empty() {
             crate::clipboard::write_resources(&stats, cx);
+            if let Some(batch) = batch && crate::clipboard::read_resources(cx) == stats {
+                batch.hand_off();
+            }
             tree.clipboard = stats;
             tree.cut = cut;
             tree.file_copied = true;

@@ -402,7 +402,7 @@ fn check_highlighted_copy(cx: &mut TestAppContext, paste: &str) {
         let fallback = gpui::ClipboardItem::new_string("fallback".into());
         cx.write_to_clipboard(fallback.clone());
         let retained = super::BatchClipboard::default();
-        retained.replace(Some(fallback));
+        retained.item.replace(Some(fallback));
         workbench.commands.batch_clipboard = Some(retained);
         let batch = json!({"commands": ["editor.action.clipboardCopyWithSyntaxHighlightingAction", "cursorEnd", paste]});
         let outcome = workbench.execute_command_with_owner("runCommands", vec![batch], Some(Default::default()), window, cx);
@@ -426,7 +426,7 @@ fn a_dependent_paste_cannot_read_replacement_metadata(cx: &mut TestAppContext) {
         window.focus(&workbench.editor_focus, cx);
         let item = gpui::ClipboardItem::new_string("fallback".into());
         let batch = super::BatchClipboard::default();
-        batch.replace(Some(item.clone()));
+        batch.item.replace(Some(item.clone()));
         workbench.commands.batch_clipboard = Some(batch);
         cx.write_to_clipboard(gpui::ClipboardItem::new_string_with_json_metadata("fallback".into(), json!({"foreign": true})));
         assert_ne!(cx.read_from_clipboard(), Some(item.clone()));
@@ -457,9 +457,9 @@ fn paste_as_text_cannot_consume_a_write_that_only_cleared_the_clipboard(cx: &mut
         window.focus(&workbench.editor_focus, cx);
         let batch = super::BatchClipboard::default();
         let fallback = gpui::ClipboardItem::new_string("fallback".into());
-        batch.replace(Some(fallback.clone()));
+        batch.item.replace(Some(fallback.clone()));
         let failed = gpui::ClipboardItem::new_string("unpublished".into());
-        super::record_clipboard_output(&mut batch.borrow_mut(), failed, super::clipboard_write_completed(18, 19), None);
+        super::record_clipboard_output(&mut batch.item.borrow_mut(), failed, super::clipboard_write_completed(18, 19), None);
         workbench.commands.batch_clipboard = Some(batch);
         assert_eq!(workbench.command_clipboard(cx), None);
         drop(workbench.execute_command("editor.action.pasteAsText", vec![], window, cx));
@@ -540,6 +540,20 @@ fn check_forwarded_refusal(cx: &mut TestAppContext, response: Result<Value, Valu
 
 #[gpui::test]
 fn a_callback_paste_as_text_uses_its_batch_after_the_ambient_batch_is_restored(cx: &mut TestAppContext) {
+    check_callback_paste(cx, "fallback");
+}
+
+#[gpui::test]
+fn native_copy_supersedes_a_callback_fallback_before_paste_as_text(cx: &mut TestAppContext) {
+    check_callback_paste(cx, "page");
+}
+
+#[gpui::test]
+fn starting_a_sibling_batch_cannot_restore_an_older_fallback(cx: &mut TestAppContext) {
+    check_callback_paste(cx, "newer");
+}
+
+fn check_callback_paste(cx: &mut TestAppContext, expected: &str) {
     let (workbench, cx, host) = workbench_with_host(cx);
     let id = "test.pasteRetained";
     let copy = "editor.action.clipboardCopyAction";
@@ -565,16 +579,55 @@ fn a_callback_paste_as_text_uses_its_batch_after_the_ambient_batch_is_restored(c
     let key = message.args[1][super::MENU_INVOCATION].as_str().unwrap();
     workbench.update_in(cx, |workbench, window, cx| {
         workbench.answer_host_request("MainThreadClipboard", "$writeText", &[json!("fallback"), json!(key)], window, cx).unwrap();
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string("unrelated".into()));
+        if expected == "newer" {
+            return;
+        }
+        if expected == "page" {
+            // The same handoff used by dispatch_page_edit, followed by page publication.
+            let batch = workbench.commands.menu_invocations[key].batch.as_ref().unwrap();
+            assert!(batch.item.borrow().is_some());
+            batch.hand_off();
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("page".into()));
+        } else {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("unrelated".into()));
+        }
         workbench.answer_host_request("MainThreadCommands", "$executeCommand", &[json!("editor.action.pasteAsText"), json!([]), json!(false), json!(key)], window, cx).unwrap();
     });
     cx.run_until_parked();
+    if expected == "newer" {
+        let start = |command: Value, cx: &mut VisualTestContext| workbench.update_in(cx, |workbench, window, cx| {
+            let batch = json!({"commands": [command]});
+            workbench.execute_callback_command("runCommands", vec![batch], None, Some(key.to_owned()), window, cx)
+        });
+        let first = start(json!({"command": id, "args": message.args[1]}), cx);
+        cx.run_until_parked();
+        let child = host.try_iter().find(|call| call.method == "$executeContributedCommand").unwrap();
+        workbench.update_in(cx, |workbench, window, cx| {
+            let child_key = child.args[1][super::MENU_INVOCATION].clone();
+            workbench.answer_host_request("MainThreadClipboard", "$writeText", &[json!("newer"), child_key], window, cx).unwrap();
+        });
+        let second = start(json!("editor.action.pasteAsText"), cx);
+        cx.run_until_parked();
+        child.reply.unwrap().send(Ok(Value::Null)).unwrap();
+        cx.run_until_parked();
+        for outcome in [first, second] {
+            let Outcome::Pending(mut reply) = outcome else { panic!("expected batch") };
+            assert_eq!(reply.try_recv().unwrap(), Some(Ok(Value::Null)));
+        }
+    }
     workbench.update(cx, |workbench, _| {
-        assert_eq!(workbench.editors.active().unwrap().document().lines.join("\n"), "fallback");
+        assert_eq!(workbench.editors.active().unwrap().document().lines.join("\n"), expected);
     });
     message.reply.unwrap().send(Ok(Value::Null)).unwrap();
     cx.run_until_parked();
-    drop(outcome);
+    let Outcome::Pending(mut reply) = outcome else { panic!("expected outer batch") };
+    let result = if expected == "fallback" {
+        // The retained text was pasted, but the live clipboard changed before completion.
+        Err(super::missing_webview_error("copy"))
+    } else {
+        Ok(Value::Null)
+    };
+    assert_eq!(reply.try_recv().unwrap(), Some(result));
 }
 
 #[gpui::test]

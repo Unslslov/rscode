@@ -38,10 +38,10 @@ fn dispatch_page_edit(page: &mut Webview, command: &str, retained: Option<crate:
     // Native Copy and Cut bypass GPUI's clipboard writer. Do not retain an earlier
     // fallback once the page takes responsibility for the next clipboard value.
     if matches!(command, "cut" | "copy") && let Some(batch) = &retained {
-        batch.take();
+        batch.hand_off();
     }
     // Only the native page needs this gate. Editors and inputs use the captured item.
-    let item = retained.and_then(|batch| batch.borrow().clone());
+    let item = retained.and_then(|batch| batch.item.borrow().clone());
     if command == "paste" && item.is_some() && cx.read_from_clipboard() != item {
         return Outcome::Ready(Err(crate::commands::missing_webview_error("paste")));
     }

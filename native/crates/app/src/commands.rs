@@ -118,7 +118,22 @@ pub type Handler = Rc<dyn Fn(&mut Workbench, Vec<Value>, &mut Window, &mut Conte
 // type alone cannot distinguish multiple pages contributed by the same extension.
 const MENU_INVOCATION: &str = "$rscodeWebviewMenuInvocation";
 
-pub(crate) type BatchClipboard = Rc<std::cell::RefCell<Option<gpui::ClipboardItem>>>;
+// One authoritative item per batch. A callback records whether it repaired its
+// own refusal, but must never copy an older item back over a later producer.
+pub(crate) type BatchClipboard = Rc<BatchOutput>;
+
+#[derive(Default)]
+pub(crate) struct BatchOutput {
+    pub(crate) item: std::cell::RefCell<Option<gpui::ClipboardItem>>,
+    handed_off: std::cell::Cell<bool>,
+}
+
+impl BatchOutput {
+    pub(crate) fn hand_off(&self) {
+        self.item.take();
+        self.handed_off.set(true);
+    }
+}
 
 struct MenuInvocation {
     host: u32,
@@ -130,8 +145,8 @@ struct MenuInvocation {
     refused: Option<Value>,
     refusals: u64,
     parent: Option<String>,
-    /// The first refused Cut or Copy and the last fallback written by this callback since refusal.
-    clipboard_refusal: Option<(Value, Option<gpui::ClipboardItem>)>,
+    /// First refused Cut or Copy and whether this invocation supplied a replacement.
+    clipboard_refusal: Option<(Value, bool)>,
     /// A child can inherit the obligation to supply output without refusing a copy itself.
     refused_copy: bool,
     batch: Option<BatchClipboard>,
@@ -140,13 +155,10 @@ struct MenuInvocation {
 impl MenuInvocation {
     fn unreplaced_output(&self, cx: &gpui::App) -> Option<Value> {
         let (error, written) = self.clipboard_refusal.as_ref()?;
-        (written.is_none() || *written != cx.read_from_clipboard()).then(|| error.clone())
-    }
-
-    fn keep_output(&self, batch: Option<&BatchClipboard>) {
-        if let (Some(batch), Some((_, Some(item)))) = (batch, &self.clipboard_refusal) {
-            batch.replace(Some(item.clone()));
-        }
+        let replaced = *written && self.batch.as_ref().is_some_and(|batch| {
+            batch.handed_off.get() || batch.item.borrow().as_ref().is_some_and(|item| Some(item) == cx.read_from_clipboard().as_ref())
+        });
+        (!replaced).then(|| error.clone())
     }
 }
 
@@ -253,7 +265,8 @@ impl Commands {
             }
             if copies {
                 call.refused_copy = true;
-                call.clipboard_refusal.get_or_insert_with(|| (error.clone(), None)).1 = None;
+                call.batch.get_or_insert_with(Default::default);
+                call.clipboard_refusal.get_or_insert_with(|| (error.clone(), false)).1 = false;
             }
         }
     }
@@ -336,7 +349,7 @@ impl Workbench {
 
     /// Paste providers must see the verified item, including its original metadata and paths.
     pub(crate) fn command_clipboard(&self, cx: &gpui::App) -> Option<gpui::ClipboardItem> {
-        self.commands.batch_clipboard.as_ref().and_then(|batch| batch.borrow().clone()).or_else(|| cx.read_from_clipboard())
+        self.commands.batch_clipboard.as_ref().and_then(|batch| batch.item.borrow().clone()).or_else(|| cx.read_from_clipboard())
     }
 
     pub(crate) fn write_command_clipboard(&mut self, item: gpui::ClipboardItem, cx: &gpui::App) {
@@ -349,7 +362,7 @@ impl Workbench {
         // Track the producer at the write site, including Copy With Syntax Highlighting.
         // An unrelated system write must never update a batch's retained item.
         let batch = call.as_ref().and_then(|call| call.batch.clone()).or_else(|| self.commands.batch_clipboard.clone())
-            .filter(|batch| batch.borrow().is_some());
+            .filter(|batch| batch.item.borrow().is_some() || call.as_ref().is_some_and(|call| call.clipboard_refusal.is_some()));
         let pending = call.and_then(|call| call.clipboard_refusal.as_mut());
         if pending.is_none() && batch.is_none() {
             cx.write_to_clipboard(item);
@@ -369,11 +382,12 @@ impl Workbench {
         // The GPUI test clipboard lacks the Windows line-ending conversion.
         #[cfg(target_os = "windows")]
         let live = if cx.is_test() { live.map(normalized_item) } else { live };
-        if let Some(batch) = batch {
-            record_clipboard_output(&mut batch.borrow_mut(), output.clone(), completed, live.as_ref());
-        }
-        if let Some((_, written)) = pending {
-            record_clipboard_output(written, output, completed, live.as_ref());
+        if let Some(batch) = batch && completed {
+            batch.handed_off.set(false);
+            record_clipboard_output(&mut batch.item.borrow_mut(), output, completed, live.as_ref());
+            if let Some((_, written)) = pending {
+                *written = batch.item.borrow().is_some();
+            }
         }
     }
 
@@ -404,7 +418,6 @@ impl Workbench {
         call_args.extend(args);
         let reply = self.host.call("ExtHostCommands", "$executeContributedCommand", call_args);
         let Some(key) = invocation else { return Outcome::Pending(reply) };
-        let batch = self.commands.batch_clipboard.clone();
         let (sender, receiver) = oneshot::channel();
         cx.spawn(async move |workbench, cx| {
             let result = reply.await;
@@ -413,9 +426,6 @@ impl Workbench {
                 // A write by another command cannot satisfy this refusal. Also check that
                 // the callback's output has not been overwritten before the batch resumes.
                 let unreplaced = if in_batch { call.unreplaced_output(cx) } else { None };
-                if in_batch && unreplaced.is_none() && matches!(result, Ok(Ok(_))) {
-                    call.keep_output(batch.as_ref());
-                }
                 Some((call.refused, unreplaced))
             }).ok().flatten().unwrap_or_default();
             if let Ok(result) = result {
@@ -518,13 +528,7 @@ impl Workbench {
         // A nested `$executeCommand` runs after the batch handler restored the ambient
         // clipboard. The validated callback still owns the batch its write updated.
         let batch = match callback.as_deref() {
-            Some(key) => self.commands.menu_invocations.get(key).and_then(|call| {
-                let batch = call.batch.clone();
-                if batch.as_ref().is_some_and(|batch| batch.borrow().is_none()) {
-                    call.keep_output(batch.as_ref());
-                }
-                batch
-            }),
+            Some(key) => self.commands.menu_invocations.get(key).and_then(|call| call.batch.clone()),
             None => self.commands.batch_clipboard.clone(),
         };
         self.welcome_command_executed(id);
@@ -620,7 +624,7 @@ impl Workbench {
                 let key = crate::debug::generate_uuid();
                 // A batch started after a refusal can itself supply the fallback. Never
                 // inherit another batch's write or credit a refusal that happened later.
-                let inherited = call.clipboard_refusal.as_ref().map(|(error, _)| (error.clone(), None));
+                let inherited = call.clipboard_refusal.as_ref().map(|(error, _)| (error.clone(), false));
                 let version = call.refusals;
                 let child = MenuInvocation {
                     host: call.host, window: call.window, view_type: call.view_type.clone(), target: call.target.clone(),
@@ -630,11 +634,6 @@ impl Workbench {
                 workbench.commands.menu_invocations.insert(key.clone(), child);
                 Some((key, version))
             });
-            if let Some(key) = &workbench.commands.callback
-                && let Some(call) = workbench.commands.menu_invocations.get(key)
-            {
-                call.keep_output(Some(&batch));
-            }
             let cleanup = callback.clone();
             let callback = callback.map(|(key, _)| key);
             cx.spawn_in(window, async move |workbench, cx| {
@@ -667,11 +666,7 @@ impl Workbench {
                             if call.refused.as_ref().is_some_and(unconfirmed_paste) {
                                 return call.refused.clone();
                             }
-                            let failure = call.unreplaced_output(cx);
-                            if failure.is_none() {
-                                call.keep_output(Some(&batch));
-                            }
-                            failure
+                            call.unreplaced_output(cx)
                         });
                         match failure {
                             Ok(Some(error)) => { let _ = sender.send(Err(error)); return; }
@@ -709,12 +704,12 @@ impl Workbench {
                         let missing_copy = call.refused_copy && call.unreplaced_output(cx).is_some();
                         workbench.commands.record_menu_refusal(parent, error, missing_copy);
                     } else if matches!(result, Ok(Ok(_)))
-                        && let Some((_, Some(item))) = call.clipboard_refusal
+                        && let Some((_, true)) = call.clipboard_refusal
                         && let Some(parent) = workbench.commands.menu_invocations.get_mut(parent)
                         && parent.refusals == version
                         && let Some((_, written)) = &mut parent.clipboard_refusal
                     {
-                        *written = Some(item);
+                        *written = true;
                     }
                 });
                 if let Ok(result) = result {

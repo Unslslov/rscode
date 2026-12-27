@@ -388,14 +388,14 @@ impl Workbench {
         self.commands.register("problems.action.copy", |workbench, _, _, cx| {
             let markers: Vec<String> = workbench.selected_problem_markers().iter().map(|marker| marker_json(marker)).collect();
             if !markers.is_empty() {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("[{}]", markers.join(","))));
+                workbench.write_command_clipboard(gpui::ClipboardItem::new_string(format!("[{}]", markers.join(","))), cx);
             }
             Outcome::done()
         });
         self.commands.register("problems.action.copyMessage", |workbench, _, _, cx| {
             let messages: Vec<String> = workbench.selected_problem_markers().iter().map(|marker| marker.message.clone()).collect();
             if !messages.is_empty() {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(messages.join("\n")));
+                workbench.write_command_clipboard(gpui::ClipboardItem::new_string(messages.join("\n")), cx);
             }
             Outcome::done()
         });
@@ -403,7 +403,7 @@ impl Workbench {
             let Some(Row::Related(uri, index, related)) = workbench.problems.selected.clone() else { return Outcome::done() };
             let marker = workbench.problems_resources().into_iter().find(|resource| resource.resource == uri).and_then(|resource| resource.markers.get(index).cloned());
             if let Some(message) = marker.as_ref().and_then(|marker| related_information(marker).get(related)).and_then(|related| related["message"].as_str()) {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(message.to_owned()));
+                workbench.write_command_clipboard(gpui::ClipboardItem::new_string(message.to_owned()), cx);
             }
             Outcome::done()
         });

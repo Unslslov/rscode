@@ -81,6 +81,10 @@ pub struct Host {
 }
 
 impl Host {
+    fn new(parent: HWND) -> Self {
+        Self { hwnd: child_window(parent), controller: RefCell::default(), webview: RefCell::default(), frame: Cell::default(), menu_clip: MenuClip::default(), placed: Cell::default(), closed: Cell::default() }
+    }
+
     fn move_to(&self, frame: RECT) {
         if self.frame.get() == Some(frame) {
             return;
@@ -107,7 +111,7 @@ impl Host {
     /// Copy, Cut and Paste in a batch also accept a notebook back layer. Its host is
     /// reparented under a clip window of the GPUI window. Menu focus keeps `belongs_to`:
     /// callers there need the host itself to be the child, and an inset is a direct child.
-    pub(crate) fn batch_hosted_in(&self, window: &Window) -> bool {
+    pub(crate) fn batch_hosted_in(&self, window: &impl HasWindowHandle) -> bool {
         let owner = gpui_hwnd(window);
         let Some(parent) = self.parent_window() else { return false };
         if parent == owner {
@@ -283,7 +287,7 @@ pub(super) struct Native {
 impl Native {
     pub(super) fn new(window: &Window, resources: Rc<Resources>, url: String) -> Self {
         let parent = gpui_hwnd(window);
-        let host = Rc::new(Host { hwnd: child_window(parent), controller: RefCell::default(), webview: RefCell::default(), frame: Cell::default(), menu_clip: MenuClip::default(), placed: Cell::default(), closed: Cell::default() });
+        let host = Rc::new(Host::new(parent));
         create(host.clone(), resources, url);
         Native { host, parent, document_generation: None }
     }
@@ -1085,6 +1089,37 @@ fn physical(window: &Window, bounds: Bounds<Pixels>) -> RECT {
     RECT { left, top, right: left + value(bounds.size.width).max(1), bottom: top + value(bounds.size.height).max(1) }
 }
 
+#[test]
+fn batch_routing_accepts_a_notebook_clip_only_under_its_own_window() {
+    use raw_window_handle::{Win32WindowHandle, WindowHandle};
+    use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
+
+    struct TestWindow(HWND);
+    impl HasWindowHandle for TestWindow {
+        fn window_handle(&self) -> Result<WindowHandle<'_>, raw_window_handle::HandleError> {
+            let hwnd = std::num::NonZeroIsize::new(self.0.0 as isize).unwrap();
+            // SAFETY: this test owns the live HWND for the lifetime of the borrow.
+            Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(Win32WindowHandle::new(hwnd))) })
+        }
+    }
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            // SAFETY: created on this thread. DestroyWindow also releases the hidden children.
+            unsafe { DestroyWindow(self.0) }.unwrap();
+        }
+    }
+
+    let owner = TestWindow(child_window(HWND_MESSAGE));
+    let other = TestWindow(child_window(HWND_MESSAGE));
+    let clip = child_window(owner.0);
+    let host = Host::new(clip);
+    assert_eq!(host.parent_window(), Some(clip));
+    assert_ne!(host.parent_window(), Some(owner.0));
+    assert!(host.batch_hosted_in(&owner));
+    assert!(!host.batch_hosted_in(&other));
+    assert!(Host::new(owner.0).batch_hosted_in(&owner));
+}
+
 /// A hidden child window of `parent`.
 fn child_window(parent: HWND) -> HWND {
     static REGISTER: Once = Once::new();
@@ -1104,7 +1139,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
-fn gpui_hwnd(window: &Window) -> HWND {
+fn gpui_hwnd(window: &impl HasWindowHandle) -> HWND {
     let handle = HasWindowHandle::window_handle(window).expect("an open window has a handle");
     let RawWindowHandle::Win32(handle) = handle.as_raw() else { unreachable!("GPUI on Windows has Win32 handles") };
     HWND(handle.hwnd.get() as *mut std::ffi::c_void)

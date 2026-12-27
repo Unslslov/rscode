@@ -144,7 +144,7 @@ impl Workbench {
             let labels: Vec<String> = workbench.breadcrumb_symbols(editor).into_iter().filter(|(kind, _)| kind.is_some()).map(|(_, name)| name).collect();
             if !labels.is_empty() {
                 let separator = workbench.setting("breadcrumbs.symbolPathSeparator");
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(labels.join(separator.as_str().unwrap_or("."))));
+                workbench.write_command_clipboard(gpui::ClipboardItem::new_string(labels.join(separator.as_str().unwrap_or("."))), cx);
             }
             Outcome::done()
         });

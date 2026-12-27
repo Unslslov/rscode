@@ -204,6 +204,17 @@ impl Webview {
 
     /// `webviewElement.ts` `_send`: posts `{ channel, args }` on the host page's port.
     pub fn send(&mut self, channel: &str, data: Value) {
+        #[cfg(target_os = "windows")]
+        let mut data = data;
+        #[cfg(target_os = "windows")]
+        if channel == "content" {
+            // Panels supply their own generation. Insets and notebook back layers
+            // also need a distinct identity for each frame receiving a batch paste.
+            let generation = data["rscodeDocumentGeneration"].as_u64()
+                .unwrap_or_else(|| self.native.document_generation.unwrap_or_default().wrapping_add(1));
+            self.native.document_generation = Some(generation);
+            data["rscodeDocumentGeneration"] = json!(generation);
+        }
         let script = format!("globalThis.__vscodeWebviewHost.post({}, {})", json!(channel), data);
         match &mut self.pending {
             Some(pending) => pending.push(script),

@@ -20,7 +20,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2CustomSchemeRegistration, CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    NavigationCompletedEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
+    ExecuteScriptCompletedHandler, NavigationCompletedEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_ERROR, RGN_OR, SetWindowRgn};
@@ -261,6 +261,7 @@ fn fit(controller: &ICoreWebView2Controller, frame: RECT) {
 }
 
 pub(super) struct Native {
+    pub(super) document_generation: Option<u64>,
     host: Rc<Host>,
     /// GPUI's window, which gets the keyboard back.
     parent: HWND,
@@ -271,7 +272,7 @@ impl Native {
         let parent = gpui_hwnd(window);
         let host = Rc::new(Host { hwnd: child_window(parent), controller: RefCell::default(), webview: RefCell::default(), frame: Cell::default(), menu_clip: MenuClip::default(), placed: Cell::default(), closed: Cell::default() });
         create(host.clone(), resources, url);
-        Native { host, parent }
+        Native { host, parent, document_generation: None }
     }
 
     pub(super) fn view(&self) -> View {
@@ -324,6 +325,44 @@ impl Native {
             // SAFETY: a live webview on its thread.
             let _ = unsafe { webview.ExecuteScript(&HSTRING::from(script), None::<&ICoreWebView2ExecuteScriptCompletedHandler>) };
         }
+    }
+}
+
+// A dependent paste must not ask the browser to read the live clipboard later.
+// Only confirm an editable target that actually consumed the supplied text.
+const INSERT_VERIFIED_TEXT: &str = r#"((text, generation) => {
+  const frame = document.getElementById('active-frame');
+  if (!frame || frame.dataset.rscodeDocumentGeneration !== String(generation)) return false;
+  const doc = frame.contentDocument;
+  if (!doc?.hasFocus()) return false;
+  let target = doc.activeElement;
+  while (target?.shadowRoot?.activeElement) target = target.shadowRoot.activeElement;
+  if (!target || target.disabled || target.readOnly ||
+      !(target.isContentEditable || target.tagName === 'TEXTAREA' || target.tagName === 'INPUT')) return false;
+  let inserted = false;
+  const observe = event => { inserted = event.isTrusted && event.data === text; };
+  target.addEventListener('input', observe, true);
+  try {
+    return doc.execCommand('insertText', false, text) && inserted;
+  } finally {
+    target.removeEventListener('input', observe, true);
+  }
+})"#;
+
+impl Webview {
+    pub(crate) fn paste_verified_text(&self, text: &str) -> futures::channel::oneshot::Receiver<bool> {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        self.native.take_keyboard();
+        let Some(webview) = self.native.host.webview.borrow().clone() else { return receiver };
+        let Some(generation) = self.native.document_generation else { return receiver };
+        let script = format!("{INSERT_VERIFIED_TEXT}({}, {generation})", serde_json::json!(text));
+        let completed = ExecuteScriptCompletedHandler::create(Box::new(move |status, result| {
+            let _ = sender.send(status.is_ok() && result == "true");
+            Ok(())
+        }));
+        // SAFETY: the WebView2 interface is live on its UI thread. The handler owns its sender.
+        let _ = unsafe { webview.ExecuteScript(&HSTRING::from(script), &completed) };
+        receiver
     }
 }
 

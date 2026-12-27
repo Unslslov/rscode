@@ -34,6 +34,36 @@ pub(super) const WEBVIEW_INPUT: &str = "workbench.editors.webviewInput";
 /// mainThreadWebviewPanels.ts `WebviewViewTypeTransformer`: the editor's view type is the extension's with this prefix.
 const VIEW_TYPE_PREFIX: &str = "mainThreadWebview-";
 
+fn dispatch_page_edit(page: &mut Webview, command: &str, retained: Option<crate::commands::BatchClipboard>, cx: &App) -> Outcome {
+    // Native Copy and Cut bypass GPUI's clipboard writer. Do not retain an earlier
+    // fallback once the page takes responsibility for the next clipboard value.
+    if matches!(command, "cut" | "copy") && let Some(batch) = &retained {
+        batch.take();
+    }
+    #[cfg(target_os = "windows")]
+    if command == "paste" && let Some(item) = retained.and_then(|batch| batch.borrow().clone()) {
+        use futures::future::{Either, select};
+        let [gpui::ClipboardEntry::String(text)] = item.entries() else {
+            return Outcome::Ready(Err(crate::commands::missing_webview_error("paste")));
+        };
+        let confirmation = page.paste_verified_text(text.text());
+        let timeout = cx.background_executor().timer(std::time::Duration::from_secs(5));
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        cx.background_executor().spawn(async move {
+            let result = match select(confirmation, Box::pin(timeout)).await {
+                Either::Left((Ok(true), _)) => Ok(Value::Null),
+                _ => Err(crate::commands::missing_webview_error("paste")),
+            };
+            let _ = sender.send(result);
+        }).detach();
+        return Outcome::Pending(receiver);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (retained, cx);
+    page.edit_command(command);
+    Outcome::done()
+}
+
 #[cfg(any(test, target_os = "windows"))]
 fn clipboard_still_current(sequence: u32, current: u32) -> bool {
     // Cut and Copy must not overwrite a newer write. Zero means the sequence was unavailable.
@@ -1122,6 +1152,7 @@ impl Workbench {
         if command == "paste" && self.batch_clipboard_changed(cx) {
             return Some(Outcome::Ready(Err(crate::commands::missing_webview_error(command))));
         }
+        let retained = self.batch_clipboard();
         // An untagged batch child asked for focus-based routing: the menu's own focus
         // return grants authority only to the menu's direct edits and tagged children.
         let menu_authority = !(matches!(target, Some(WebviewCommandTarget::Batch(_))) && !args.first().is_some_and(|arg| arg.get("webview").is_some()));
@@ -1147,8 +1178,7 @@ impl Workbench {
                 if !page.view().belongs_to(window) || page.view().menu_blocks_input() {
                     return Some(Outcome::Ready(Err(crate::commands::missing_webview_error(command))));
                 }
-                page.edit_command(command);
-                return Some(Outcome::done());
+                return Some(dispatch_page_edit(page, command, retained, cx));
             }
             if input {
                 return None;
@@ -1180,7 +1210,7 @@ impl Workbench {
                         if !workbench.is_current_host(host) || !clipboard_still_current(sequence, webview::clipboard_sequence()) {
                             return None;
                         }
-                        workbench.edit_webview_for_target(&command, &[], Some(&recovered_target), menu_authority, window, cx)
+                        workbench.edit_webview_for_target(&command, &[], Some(&recovered_target), (menu_authority, retained), window, cx)
                     }).ok().flatten(),
                     // Dropping this receiver expires only this edit. The host still
                     // owes the window a focus return and may have other waiters.
@@ -1188,16 +1218,17 @@ impl Workbench {
                 };
                 let result = match result {
                     Some(Outcome::Ready(result)) => result,
-                    _ => Err(crate::commands::missing_webview_error(&command)),
+                    Some(Outcome::Pending(reply)) => reply.await.unwrap_or_else(|_| Err(crate::commands::missing_webview_error(&command))),
+                    None => Err(crate::commands::missing_webview_error(&command)),
                 };
                 let _ = sender.send(result);
             }).detach();
             return Some(Outcome::Pending(receiver));
         }
-        self.edit_webview_for_target(command, args, target.as_ref(), menu_authority, window, cx)
+        self.edit_webview_for_target(command, args, target.as_ref(), (menu_authority, retained), window, cx)
     }
 
-    fn edit_webview_for_target(&mut self, command: &str, args: &[Value], target: Option<&WebviewCommandTarget>, menu_authority: bool, window: &Window, cx: &App) -> Option<Outcome> {
+    fn edit_webview_for_target(&mut self, command: &str, args: &[Value], target: Option<&WebviewCommandTarget>, (menu_authority, retained): (bool, Option<crate::commands::BatchClipboard>), window: &Window, cx: &App) -> Option<Outcome> {
         // Only None allows the caller to use the workbench selection instead.
         let webview = if let Some(target) = target
             && matches!(command, "cut" | "copy" | "paste")
@@ -1258,8 +1289,7 @@ impl Workbench {
             }
             self.keyboard_webview()
         };
-        webview?.edit_command(command);
-        Some(Outcome::done())
+        Some(dispatch_page_edit(webview?, command, retained, cx))
     }
 
     // Complete a deliberate GPUI handoff before the next batch child, without

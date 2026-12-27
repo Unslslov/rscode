@@ -367,6 +367,41 @@ fn forwarded_batches_propagate_a_rethrown_refusal(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn highlighted_copy_supersedes_recovery_for_paste(cx: &mut TestAppContext) {
+    check_highlighted_copy(cx, "editor.action.clipboardPasteAction");
+}
+
+#[gpui::test]
+fn highlighted_copy_supersedes_recovery_for_paste_as_text(cx: &mut TestAppContext) {
+    check_highlighted_copy(cx, "editor.action.pasteAsText");
+}
+
+fn check_highlighted_copy(cx: &mut TestAppContext, paste: &str) {
+    let (workbench, cx, _host) = workbench_with_host(cx);
+    let outcome = workbench.update_in(cx, |workbench, window, cx| {
+        let doc = crate::editor::TextDocument::untitled(Path::new("Untitled-1"), "new", None, &workbench.languages, &workbench.settings.lock().unwrap());
+        workbench.editors.open(doc, false);
+        window.focus(&workbench.editor_focus, cx);
+        workbench.editors.active_mut().unwrap().select_all();
+        let fallback = gpui::ClipboardItem::new_string("fallback".into());
+        cx.write_to_clipboard(fallback.clone());
+        let retained = super::BatchClipboard::default();
+        retained.replace(Some(fallback));
+        workbench.commands.batch_clipboard = Some(retained);
+        let batch = json!({"commands": ["editor.action.clipboardCopyWithSyntaxHighlightingAction", "cursorEnd", paste]});
+        let outcome = workbench.execute_command_with_owner("runCommands", vec![batch], Some(Default::default()), window, cx);
+        workbench.commands.batch_clipboard = None;
+        outcome
+    });
+    cx.run_until_parked();
+    let Outcome::Pending(mut reply) = outcome else { panic!("expected batch") };
+    assert_eq!(reply.try_recv().unwrap(), Some(Ok(Value::Null)));
+    workbench.update_in(cx, |workbench, _, _| {
+        assert_eq!(workbench.editors.active().unwrap().document().lines.join("\n"), "newnew");
+    });
+}
+
+#[gpui::test]
 fn a_dependent_paste_cannot_read_replacement_metadata(cx: &mut TestAppContext) {
     let (workbench, cx, _host) = workbench_with_host(cx);
     workbench.update_in(cx, |workbench, _, cx| {

@@ -107,7 +107,7 @@ pub type Handler = Rc<dyn Fn(&mut Workbench, Vec<Value>, &mut Window, &mut Conte
 // type alone cannot distinguish multiple pages contributed by the same extension.
 const MENU_INVOCATION: &str = "$rscodeWebviewMenuInvocation";
 
-type BatchClipboard = Rc<std::cell::RefCell<Option<gpui::ClipboardItem>>>;
+pub(crate) type BatchClipboard = Rc<std::cell::RefCell<Option<gpui::ClipboardItem>>>;
 
 struct MenuInvocation {
     host: u32,
@@ -123,6 +123,7 @@ struct MenuInvocation {
     clipboard_refusal: Option<(Value, Option<gpui::ClipboardItem>)>,
     /// A child can inherit the obligation to supply output without refusing a copy itself.
     refused_copy: bool,
+    batch: Option<BatchClipboard>,
 }
 
 impl MenuInvocation {
@@ -299,6 +300,10 @@ impl Workbench {
         self.execute_command_with_owner(id, args, None, window, cx)
     }
 
+    pub(crate) fn batch_clipboard(&self) -> Option<BatchClipboard> {
+        self.commands.batch_clipboard.clone()
+    }
+
     pub(crate) fn batch_clipboard_changed(&self, cx: &gpui::App) -> bool {
         self.commands.batch_clipboard.as_ref().is_some_and(|batch| {
             batch.borrow().as_ref().is_some_and(|item| cx.read_from_clipboard().as_ref() != Some(item))
@@ -316,12 +321,16 @@ impl Workbench {
     }
 
     pub(crate) fn write_menu_clipboard(&mut self, key: Option<&str>, item: gpui::ClipboardItem, cx: &gpui::App) {
-        let pending = key.and_then(|key| self.commands.menu_invocations.get_mut(key))
-            .and_then(|call| call.clipboard_refusal.as_mut());
-        let Some((_, written)) = pending else {
+        let call = key.and_then(|key| self.commands.menu_invocations.get_mut(key));
+        // Track the producer at the write site, including Copy With Syntax Highlighting.
+        // An unrelated system write must never update a batch's retained item.
+        let batch = call.as_ref().and_then(|call| call.batch.clone()).or_else(|| self.commands.batch_clipboard.clone())
+            .filter(|batch| batch.borrow().is_some());
+        let pending = call.and_then(|call| call.clipboard_refusal.as_mut());
+        if pending.is_none() && batch.is_none() {
             cx.write_to_clipboard(item);
             return;
-        };
+        }
         let output = item.clone();
         // GPUI returns no status if OpenClipboard fails. Equal text alone is not proof
         // of a write. The deterministic test platform uses an in-memory clipboard.
@@ -332,7 +341,12 @@ impl Workbench {
         let completed = before.is_none_or(|seq| clipboard_write_completed(seq, crate::webview::clipboard_sequence()));
         #[cfg(not(target_os = "windows"))]
         let completed = true;
-        record_clipboard_output(written, output, completed);
+        if let Some(batch) = batch {
+            record_clipboard_output(&mut batch.borrow_mut(), output.clone(), completed);
+        }
+        if let Some((_, written)) = pending {
+            record_clipboard_output(written, output, completed);
+        }
     }
 
     pub(crate) fn menu_callback_valid(&self, key: &str, window: &Window) -> bool {
@@ -354,6 +368,7 @@ impl Workbench {
             context.insert(MENU_INVOCATION.into(), json!(key));
             self.commands.menu_invocations.insert(key.clone(), MenuInvocation {
                 host: self.extension_host_starts, window: window.window_handle().window_id(), view_type, target: target.clone().deferred(), refused: None, refusals: 0, parent: None, clipboard_refusal: None, refused_copy: false,
+                batch: self.commands.batch_clipboard.clone(),
             });
             Some(key)
         });
@@ -557,6 +572,7 @@ impl Workbench {
                 WebviewCommandTarget::Page(page) | WebviewCommandTarget::DeferredPage(page) => WebviewCommandTarget::Batch(page),
                 other => other,
             });
+            let batch = workbench.commands.batch_clipboard.clone().unwrap_or_default();
             // Concurrent runCommands calls from the same extension callback must not
             // share refusal counters or credit each other with replacement writes.
             let callback = workbench.commands.callback.clone().and_then(|parent| {
@@ -569,11 +585,11 @@ impl Workbench {
                 let child = MenuInvocation {
                     host: call.host, window: call.window, view_type: call.view_type.clone(), target: call.target.clone(),
                     refused: None, refusals: 0, parent: Some(parent), clipboard_refusal: inherited, refused_copy: false,
+                    batch: Some(batch.clone()),
                 };
                 workbench.commands.menu_invocations.insert(key.clone(), child);
                 Some((key, version))
             });
-            let batch = workbench.commands.batch_clipboard.clone().unwrap_or_default();
             if let Some(key) = &workbench.commands.callback
                 && let Some(call) = workbench.commands.menu_invocations.get(key)
             {
@@ -585,9 +601,6 @@ impl Workbench {
                 for (id, args) in commands {
                     let Ok((outcome, checkpoint)) = workbench.update_in(cx, |workbench, window, cx| {
                         let checkpoint = callback.as_ref().and_then(|key| workbench.commands.menu_invocations.get(key)).map(|call| call.refusals);
-                        if matches!(clipboard_command(&id), Some("cut" | "copy")) {
-                            batch.take();
-                        }
                         let previous = workbench.commands.batch_clipboard.replace(batch.clone());
                         let outcome = match &owner {
                             None => workbench.execute_command(&id, args, window, cx),

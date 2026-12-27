@@ -515,7 +515,18 @@ impl Workbench {
     }
 
     fn execute_scoped_command(&mut self, id: &str, args: Vec<Value>, (owner, callback): (Option<WebviewCommandTarget>, Option<String>), window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        let batch = self.commands.batch_clipboard.clone();
+        // A nested `$executeCommand` runs after the batch handler restored the ambient
+        // clipboard. The validated callback still owns the batch its write updated.
+        let batch = match callback.as_deref() {
+            Some(key) => self.commands.menu_invocations.get(key).and_then(|call| {
+                let batch = call.batch.clone();
+                if batch.as_ref().is_some_and(|batch| batch.borrow().is_none()) {
+                    call.keep_output(batch.as_ref());
+                }
+                batch
+            }),
+            None => self.commands.batch_clipboard.clone(),
+        };
         self.welcome_command_executed(id);
         self.record_terminal_command(id);
         let side = self.leave_side_group_for(id);

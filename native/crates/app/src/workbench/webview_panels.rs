@@ -1178,7 +1178,7 @@ impl Workbench {
                     return Some(Outcome::Ready(Err(crate::commands::missing_webview_error(command))));
                 }
                 #[cfg(target_os = "windows")]
-                if !page.view().belongs_to(window) || page.view().menu_blocks_input() {
+                if !page.view().batch_hosted_in(window) || page.view().menu_blocks_input() {
                     return Some(Outcome::Ready(Err(crate::commands::missing_webview_error(command))));
                 }
                 return Some(dispatch_page_edit(page, command, retained, cx));
@@ -1302,7 +1302,7 @@ impl Workbench {
         self.webview_panels.last_gpui_focus = None;
         let Some(focus) = focus else { return };
         if let Some(page) = self.keyboard_webview() {
-            if !page.view().belongs_to(window) {
+            if !page.view().batch_hosted_in(window) {
                 return;
             }
             page.release_keyboard();

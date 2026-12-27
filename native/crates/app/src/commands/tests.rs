@@ -539,6 +539,45 @@ fn check_forwarded_refusal(cx: &mut TestAppContext, response: Result<Value, Valu
 }
 
 #[gpui::test]
+fn a_callback_paste_as_text_uses_its_batch_after_the_ambient_batch_is_restored(cx: &mut TestAppContext) {
+    let (workbench, cx, host) = workbench_with_host(cx);
+    let id = "test.pasteRetained";
+    let copy = "editor.action.clipboardCopyAction";
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.answer_host_request("MainThreadCommands", "$registerCommand", &[json!(id)], window, cx).unwrap();
+        let doc = crate::editor::TextDocument::untitled(Path::new("Untitled-1"), "", None, &workbench.languages, &workbench.settings.lock().unwrap());
+        workbench.editors.open(doc, false);
+        window.focus(&workbench.editor_focus, cx);
+    });
+    let outcome = workbench.update_in(cx, |workbench, window, cx| {
+        let batch = json!({ "commands": [{ "command": id, "args": { "webview": "preview" } }] });
+        workbench.execute_command_with_owner("runCommands", vec![batch], Some(Default::default()), window, cx)
+    });
+    cx.run_until_parked();
+    let message = host.try_iter().find(|call| call.method == "$executeContributedCommand").expect("the contributed callback runs");
+    let nested = workbench.update_in(cx, |workbench, window, cx| workbench.execute_forwarded_command(copy, vec![message.args[1].clone()], None, window, cx));
+    cx.run_until_parked();
+    let refusal = match nested {
+        Outcome::Ready(result) => result,
+        Outcome::Pending(mut pending) => pending.try_recv().unwrap().expect("Copy settles"),
+    };
+    assert_eq!(refusal, Err(super::missing_webview_error("copy")));
+    let key = message.args[1][super::MENU_INVOCATION].as_str().unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.answer_host_request("MainThreadClipboard", "$writeText", &[json!("fallback"), json!(key)], window, cx).unwrap();
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("unrelated".into()));
+        workbench.answer_host_request("MainThreadCommands", "$executeCommand", &[json!("editor.action.pasteAsText"), json!([]), json!(false), json!(key)], window, cx).unwrap();
+    });
+    cx.run_until_parked();
+    workbench.update(cx, |workbench, _| {
+        assert_eq!(workbench.editors.active().unwrap().document().lines.join("\n"), "fallback");
+    });
+    message.reply.unwrap().send(Ok(Value::Null)).unwrap();
+    cx.run_until_parked();
+    drop(outcome);
+}
+
+#[gpui::test]
 fn a_rethrown_nested_refusal_stops_enclosing_batches_through_the_host(cx: &mut TestAppContext) {
     let (workbench, cx, host) = workbench_with_host(cx);
     let id = "test.copyFromMenu";

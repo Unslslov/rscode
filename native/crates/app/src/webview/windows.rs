@@ -104,6 +104,19 @@ impl Host {
         self.parent_window() == Some(gpui_hwnd(window))
     }
 
+    /// Copy, Cut and Paste in a batch also accept a notebook back layer. Its host is
+    /// reparented under a clip window of the GPUI window. Menu focus keeps `belongs_to`:
+    /// callers there need the host itself to be the child, and an inset is a direct child.
+    pub(crate) fn batch_hosted_in(&self, window: &Window) -> bool {
+        let owner = gpui_hwnd(window);
+        let Some(parent) = self.parent_window() else { return false };
+        if parent == owner {
+            return true;
+        }
+        // SAFETY: the clip window is created on this UI thread, the same as the host.
+        unsafe { GetParent(parent) }.ok() == Some(owner)
+    }
+
     fn parent_window(&self) -> Option<HWND> {
         // SAFETY: the live child and GPUI windows are on this thread.
         unsafe { GetParent(self.hwnd) }.ok()

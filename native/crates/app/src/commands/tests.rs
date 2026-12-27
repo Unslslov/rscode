@@ -293,6 +293,22 @@ fn missing_webview_warning_uses_the_language_pack_and_keeps_its_code() {
 }
 
 #[test]
+fn unconfirmed_paste_warning_uses_the_language_pack_and_keeps_its_code() {
+    let english = super::unconfirmed_paste_error();
+    assert_eq!(english["message"], "WebView2 did not confirm the paste. Check the destination before retrying.");
+    assert_eq!(english["code"], "WebviewPasteUnconfirmed");
+    let _pack = crate::nls::test_pack::set(json!({
+        "vs/workbench/contrib/webview/browser/webview.contribution": {
+            "pasteUnconfirmed": "WebView2 n'a pas confirmé le collage. Vérifiez la destination avant de réessayer."
+        }
+    }));
+    let error = super::unconfirmed_paste_error();
+    assert_eq!(error["message"], "WebView2 n'a pas confirmé le collage. Vérifiez la destination avant de réessayer.");
+    assert_eq!(error["code"], "WebviewPasteUnconfirmed");
+    assert!(error["message"].as_str().unwrap().contains("destination"));
+}
+
+#[test]
 fn clipboard_targets_respect_focus_after_dismissal() {
     use super::WebviewCommandTarget::{Batch, DeferredPage, Page, Unavailable};
     // Every live menu route must participate in Windows clip recovery.
@@ -445,12 +461,12 @@ fn paste_as_text_cannot_consume_a_write_that_only_cleared_the_clipboard(cx: &mut
         let failed = gpui::ClipboardItem::new_string("unpublished".into());
         super::record_clipboard_output(&mut batch.borrow_mut(), failed, super::clipboard_write_completed(18, 19), None);
         workbench.commands.batch_clipboard = Some(batch);
-        assert_eq!(workbench.command_clipboard(cx), Some(fallback));
+        assert_eq!(workbench.command_clipboard(cx), None);
         drop(workbench.execute_command("editor.action.pasteAsText", vec![], window, cx));
     });
     cx.run_until_parked();
     workbench.update_in(cx, |workbench, _, _| {
-        assert_eq!(workbench.editors.active().unwrap().document().lines.join("\n"), "fallback");
+        assert_eq!(workbench.editors.active().unwrap().document().lines.join("\n"), "");
     });
 }
 

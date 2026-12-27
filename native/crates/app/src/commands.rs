@@ -85,6 +85,17 @@ pub(crate) fn missing_webview_error(command: &str) -> Value {
     error
 }
 
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) fn unconfirmed_paste_error() -> Value {
+    let message = crate::nls::localize_key(
+        Some("vs/workbench/contrib/webview/browser/webview.contribution#pasteUnconfirmed"),
+        "WebView2 did not confirm the paste. Check the destination before retrying.",
+    );
+    let mut error = error_value(&message);
+    error["code"] = json!("WebviewPasteUnconfirmed");
+    error
+}
+
 /// What a command returns: a value now, or one an extension host sends later. Errors are `SerializedError`s.
 pub enum Outcome {
     Ready(Result<Value, Value>),
@@ -186,8 +197,9 @@ fn normalized_item(mut item: gpui::ClipboardItem) -> gpui::ClipboardItem {
 
 fn record_clipboard_output(written: &mut Option<gpui::ClipboardItem>, item: gpui::ClipboardItem, completed: bool, live: Option<&gpui::ClipboardItem>) {
     // EmptyClipboard advances the Windows sequence even if SetClipboardData fails.
-    if completed && live == Some(&item) {
-        *written = Some(item);
+    // A completed write replaces the retained item, including with nothing when publication failed.
+    if completed {
+        *written = (live == Some(&item)).then_some(item);
     }
 }
 

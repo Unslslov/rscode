@@ -61,11 +61,7 @@ fn dispatch_page_edit(page: &mut Webview, command: &str, retained: Option<crate:
             let result = match select(confirmation, Box::pin(timeout)).await {
                 Either::Left((Ok(Some(true)), _)) => Ok(Value::Null),
                 Either::Left((Ok(Some(false)), _)) => Err(crate::commands::missing_webview_error("paste")),
-                _ => {
-                    let mut error = crate::commands::error_value("WebView2 did not confirm the paste. Check the destination before retrying.");
-                    error["code"] = json!("WebviewPasteUnconfirmed");
-                    Err(error)
-                }
+                _ => Err(crate::commands::unconfirmed_paste_error()),
             };
             let _ = sender.send(result);
         }).detach();

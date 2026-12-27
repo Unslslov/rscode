@@ -94,3 +94,62 @@ test('a stalled renderer cannot insert after the host deadline', () => {
 test('existing text elsewhere does not confirm a transformed contenteditable edit', () => {
 	expect(retainedPaste(1500, true).result).toBeNull();
 });
+
+test('retained paste confirms a same-text contenteditable replacement', () => {
+	const pasted = contentEditablePaste('b', { shadow: false });
+	expect(pasted).toEqual({ result: true, edits: 1, text: 'abc' });
+});
+
+test('retained paste reads a contenteditable selection inside an open shadow root', () => {
+	const pasted = contentEditablePaste('x', { shadow: true });
+	expect(pasted).toEqual({ result: true, edits: 1, text: 'axc' });
+});
+
+function contentEditablePaste(text: string, options: { shadow: boolean }) {
+	const source = readFileSync(join(import.meta.dir, '../../../native/crates/app/src/webview/windows.rs'), 'utf8');
+	const script = source.match(/const INSERT_VERIFIED_TEXT: &str = r#"([\s\S]*?)"#;/)![1];
+	const host = {};
+	let inside = { startOffset: 1, endOffset: 2, collapsed: false, commonAncestorContainer: null as unknown };
+	const target = {
+		tagName: 'DIV', isContentEditable: true, textContent: 'abc', parent: host,
+		getRootNode() { return options.shadow ? shadow : doc; },
+		contains(node: unknown) { return node === target; },
+	};
+	inside.commonAncestorContainer = target;
+	const shadow = {
+		getSelection: () => ({ rangeCount: 1, getRangeAt: () => inside }),
+	};
+	let edits = 0;
+	const doc = {
+		activeElement: options.shadow ? host : target,
+		hasFocus: () => true,
+		// The document selection is retargeted to the shadow host and must not be used.
+		getSelection: () => options.shadow
+			? { rangeCount: 1, getRangeAt: () => ({ commonAncestorContainer: host, startOffset: 0, endOffset: 0, collapsed: false }), getComposedRanges: () => [] }
+			: { rangeCount: 1, getRangeAt: () => inside },
+		createRange() {
+			let start = 0, end = target.textContent.length;
+			return {
+				selectNodeContents() {},
+				setStart(_: unknown, offset: number) { start = offset; },
+				setEnd(_: unknown, offset: number) { end = offset; },
+				toString: () => target.textContent.slice(start, end),
+			};
+		},
+		execCommand(command: string, _ui: boolean, inserted: string) {
+			expect(command).toBe('insertText');
+			edits++;
+			const next = target.textContent.slice(0, inside.startOffset) + inserted + target.textContent.slice(inside.endOffset);
+			target.textContent = next;
+			inside = { startOffset: inside.startOffset + inserted.length, endOffset: inside.startOffset + inserted.length, collapsed: true, commonAncestorContainer: target };
+			return true;
+		},
+	};
+	if (options.shadow) Object.assign(host, { shadowRoot: { activeElement: target } });
+	const frame = { dataset: { rscodeDocumentGeneration: '7' }, contentDocument: doc };
+	const paste = runInNewContext(script, {
+		document: { getElementById: () => frame }, Date: { now: () => 1500 },
+		performance: { timeOrigin: 1000, now: () => 500 },
+	});
+	return { result: paste(text, 7, 1000, 6000), edits, text: target.textContent };
+}

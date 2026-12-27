@@ -342,12 +342,30 @@ const INSERT_VERIFIED_TEXT: &str = r#"((text, generation, issued, expires) => {
   const field = !target.isContentEditable;
   const before = field ? target.value : target.textContent;
   const start = target.selectionStart, end = target.selectionEnd;
+  const root = typeof target.getRootNode === 'function' ? target.getRootNode() : doc;
+  // Chromium retargets a selection inside an open shadow tree to the host.
+  // Read that tree's selection, or the composed range, and still require it to sit in the target.
+  const rangeIn = () => {
+    const ranges = [];
+    if (root && root !== doc && typeof root.getSelection === 'function') {
+      const selection = root.getSelection();
+      if (selection?.rangeCount === 1) ranges.push(selection.getRangeAt(0));
+    }
+    const selection = doc.getSelection?.();
+    if (typeof selection?.getComposedRanges === 'function') {
+      const composed = root && root !== doc ? selection.getComposedRanges({ shadowRoots: [root] }) : selection.getComposedRanges();
+      if (composed?.[0]) ranges.push(composed[0]);
+    }
+    if (selection?.rangeCount === 1) ranges.push(selection.getRangeAt(0));
+    return ranges.find(range => target.contains(range.commonAncestorContainer)) ?? null;
+  };
+  const collapsed = range => range.collapsed === true || (range.collapsed == null && range.startOffset === range.endOffset);
   let expected = field && start != null ? before.slice(0, start) + text + before.slice(end) : null;
+  let selected = field && start !== end;
   if (!field) {
-    const selection = doc.getSelection();
-    if (selection?.rangeCount !== 1) return false;
-    const range = selection.getRangeAt(0);
-    if (!target.contains(range.commonAncestorContainer)) return false;
+    const range = rangeIn();
+    if (!range) return false;
+    selected = !collapsed(range);
     const left = doc.createRange(), right = doc.createRange();
     left.selectNodeContents(target);
     left.setEnd(range.startContainer, range.startOffset);
@@ -361,8 +379,9 @@ const INSERT_VERIFIED_TEXT: &str = r#"((text, generation, issued, expires) => {
   if (now < issued || now >= expires || performance.timeOrigin + performance.now() >= expires) return false;
   const accepted = doc.execCommand('insertText', false, text);
   const after = field ? target.value : target.textContent;
-  if (expected !== null && after === expected &&
-      (after !== before || (start !== end && target.selectionStart === target.selectionEnd))) return true;
+  const afterRange = field ? null : rangeIn();
+  const replaced = selected && (field ? target.selectionStart === target.selectionEnd : !!afterRange && collapsed(afterRange));
+  if (expected !== null && after === expected && (after !== before || replaced)) return true;
   // A transformed edit or missing acknowledgement is not proof of a refusal.
   return !accepted && before === after ? false : null;
 })"#;

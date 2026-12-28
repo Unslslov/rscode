@@ -380,15 +380,9 @@ impl Workbench {
         let mut native_return = false;
         #[cfg(target_os = "windows")]
         let menu_page = menu.webview_panel.as_ref().or(menu.webview_to_return.as_ref());
-        #[cfg(target_os = "windows")]
-        self.note_webview_menu_gpui_return(None, None, window);
         if menu.focus.contains_focused(window, cx) {
             match &menu.focus_to_return {
-                Some(focus) => {
-                    window.focus(focus, cx);
-                    #[cfg(target_os = "windows")]
-                    self.note_webview_menu_gpui_return(menu_page, Some(focus), window);
-                }
+                Some(focus) => window.focus(focus, cx),
                 None => {
                     window.blur(cx);
                     #[cfg(target_os = "windows")]
@@ -506,7 +500,6 @@ impl Workbench {
             _ => id.clone(),
         };
         let args = menu.args.clone();
-        let webview_owner = menu.webview_panel.clone();
         let item_run = menu.item_runs.get(&id).cloned();
         if let Some(key) = menu.primary_action_storage_key.as_ref().filter(|_| menu.remember_primary_action) {
             self.workspace_storage.lock().unwrap().set(key, id.clone());
@@ -525,7 +518,7 @@ impl Workbench {
                 run(self, window, cx);
                 None
             }
-            None => Some(self.execute_command_with_owner(&id, args, webview_owner, window, cx)),
+            None => Some(self.execute_command(&id, args, window, cx)),
         };
         self.extensions_viewlet.menu_store = None;
         self.appearance_editor.menu_terminal = None;

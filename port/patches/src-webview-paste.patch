@@ -1,11 +1,11 @@
 diff --git a/src/vs/workbench/contrib/webview/browser/pre/index.html b/src/vs/workbench/contrib/webview/browser/pre/index.html
-index 19d015f..2eb0b0a 100644
+index 19d015f..45b7a54 100644
 --- a/src/vs/workbench/contrib/webview/browser/pre/index.html
 +++ b/src/vs/workbench/contrib/webview/browser/pre/index.html
 @@ -7,3 +7,3 @@
  	<meta http-equiv="Content-Security-Policy"
 -		content="default-src 'none'; script-src 'sha256-zF/4Petz5KOqNoKwzhNOcYCVksE1kUEQm7q3y14NaE0=' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
-+		content="default-src 'none'; script-src 'sha256-XUcdLFC6Z7DcfGxYeq4F/yamFhpdddmefTMonCAT6dU=' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
++		content="default-src 'none'; script-src 'sha256-uIzUYNV4JNSdMwHv9snaBOEsRFdwNQHOttolNtA3MaU=' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
 
 @@ -618,2 +618,7 @@
  			} else if (isCopyPasteOrCut(e)) {
@@ -15,11 +15,3 @@ index 19d015f..2eb0b0a 100644
 +					return;
 +				}
  				if (onElectron) {
-@@ -1189,2 +1194,3 @@
- 						newFrame.setAttribute('id', 'active-frame');
-+						newFrame.dataset.rscodeDocumentGeneration = String(Reflect.get(data, 'rscodeDocumentGeneration'));
- 						newFrame.style.visibility = 'visible';
-@@ -1303,2 +1309,3 @@
- 						hostMessaging.postMessage('did-context-menu', {
-+							rscodeDocumentGeneration: Reflect.get(data, 'rscodeDocumentGeneration'),
- 							clientX: e.clientX,

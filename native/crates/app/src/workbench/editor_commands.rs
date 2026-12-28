@@ -191,7 +191,7 @@ impl Workbench {
                     .or_else(|| workbench.custom_text_editor_undo(id, command, window, cx))
                     .or_else(|| workbench.notebook_undo(id, window, cx))
                     .unwrap_or_else(|| {
-                        let _ = workbench.run_in_webview(if id == "editor.action.selectAll" { "selectAll" } else { id }, &[], window, cx);
+                        workbench.run_in_webview(if id == "editor.action.selectAll" { "selectAll" } else { id }, &[]);
                         Outcome::done()
                     }),
             });
@@ -378,14 +378,14 @@ impl Workbench {
         self.commands.register("cursorUndo", |workbench, _, _, cx| workbench.run_cursor_undo(false, cx));
         self.commands.register("cursorRedo", |workbench, _, _, cx| workbench.run_cursor_undo(true, cx));
         self.commands.register("editor.action.clipboardCopyAction", |workbench, args, window, cx| {
-            if let Some(outcome) = workbench.run_in_webview("copy", &args, window, cx) {
-                return outcome;
+            if workbench.run_in_webview("copy", &args) {
+                return Outcome::done();
             }
             workbench.copy_to_clipboard(false, window, cx)
         });
         self.commands.register("editor.action.clipboardCutAction", |workbench, args, window, cx| {
-            if let Some(outcome) = workbench.run_in_webview("cut", &args, window, cx) {
-                return outcome;
+            if workbench.run_in_webview("cut", &args) {
+                return Outcome::done();
             }
             workbench.copy_to_clipboard(true, window, cx)
         });
@@ -476,8 +476,8 @@ impl Workbench {
             Outcome::done()
         });
         self.commands.register("editor.action.clipboardPasteAction", |workbench, args, window, cx| {
-            if let Some(outcome) = workbench.run_in_webview("paste", &args, window, cx) {
-                return outcome;
+            if workbench.run_in_webview("paste", &args) {
+                return Outcome::done();
             }
             if !workbench.editor_focus.is_focused(window) {
                 return workbench.input_text_command("editor.action.clipboardPasteAction", window, cx).unwrap_or(Outcome::done());
@@ -485,7 +485,7 @@ impl Workbench {
             if workbench.edit_blocked(true, cx) {
                 return Outcome::done();
             }
-            let Some((text, metadata, files)) = workbench.command_clipboard(cx).and_then(super::paste_edits::item_contents) else { return Outcome::done() };
+            let Some((text, metadata, files)) = super::paste_edits::clipboard_contents(cx) else { return Outcome::done() };
             if workbench.try_paste_with_providers(&text, &metadata, &files, window, cx) {
                 return Outcome::done();
             }
@@ -538,7 +538,7 @@ impl Workbench {
             // The browser's copy of the selected text; a cut of it, which cannot be edited, does nothing.
             let selected = self.text_selection.to_text();
             if !cut && !selected.is_empty() {
-                self.write_command_clipboard(gpui::ClipboardItem::new_string(selected), cx);
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected));
             }
             return Outcome::done();
         };
@@ -571,7 +571,7 @@ impl Workbench {
             "mode": mode,
         });
         self.prepare_document_paste(&mut metadata, cx);
-        self.write_command_clipboard(ClipboardItem::new_string_with_json_metadata(copied.text, metadata), cx);
+        cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(copied.text, metadata));
         if let Some(html) = html {
             crate::clipboard::write_html(&html, cx);
         }

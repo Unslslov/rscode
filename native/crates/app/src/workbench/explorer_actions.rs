@@ -316,7 +316,7 @@ impl Workbench {
         };
         let workspace = self.workspace();
         let labels: Vec<String> = resources.iter().map(|path| crate::quick_input::path_label_without_prefix(path, workspace, relative, &separator)).collect();
-        self.write_command_clipboard(gpui::ClipboardItem::new_string(labels.join(if cfg!(windows) { "\r\n" } else { "\n" })), cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(labels.join(if cfg!(windows) { "\r\n" } else { "\n" })));
         Outcome::done()
     }
 
@@ -857,14 +857,10 @@ impl Workbench {
 
     /// `copyFileHandler` and `cutFileHandler`: `setToCopy` with the selection.
     fn copy_explorer_items(&mut self, cut: bool, cx: &mut Context<Self>) -> Outcome {
-        let batch = self.batch_clipboard();
         let Some(tree) = self.folder.as_mut() else { return Outcome::done() };
         let stats = tree.context(true, false);
         if !stats.is_empty() {
             crate::clipboard::write_resources(&stats, cx);
-            if let Some(batch) = batch && crate::clipboard::read_resources(cx) == stats {
-                batch.hand_off();
-            }
             tree.clipboard = stats;
             tree.cut = cut;
             tree.file_copied = true;

@@ -463,7 +463,7 @@ impl Workbench {
             return Outcome::done();
         }
         window.focus(&self.editor_focus, cx);
-        let Some((text, metadata, files)) = self.command_clipboard(cx).and_then(item_contents) else { return Outcome::done() };
+        let Some((text, metadata, files)) = clipboard_contents(cx) else { return Outcome::done() };
         let preference = preference.unwrap_or(Preference::Any);
         self.paste_with_providers(&text, &metadata, &files, Some(preference), window, cx);
         Outcome::done()
@@ -540,10 +540,7 @@ impl Workbench {
 
 /// The clipboard's text with its metadata and its files (`clipboardData.files`); `None` when it has neither.
 pub(super) fn clipboard_contents(cx: &mut gpui::App) -> Option<(String, Value, Vec<PathBuf>)> {
-    item_contents(cx.read_from_clipboard()?)
-}
-
-pub(super) fn item_contents(item: gpui::ClipboardItem) -> Option<(String, Value, Vec<PathBuf>)> {
+    let item = cx.read_from_clipboard()?;
     let mut contents = None;
     let mut files = Vec::new();
     for entry in item.entries() {

@@ -251,17 +251,17 @@ fn marker_json(marker: &Marker) -> String {
     String::from_utf8(out).expect("serde_json writes UTF-8")
 }
 
-fn copy_markers(workbench: &mut Workbench, markers: &[Arc<Marker>], cx: &gpui::App) {
+fn copy_markers(markers: &[Arc<Marker>], cx: &mut gpui::App) {
     if !markers.is_empty() {
         let markers: Vec<String> = markers.iter().map(|marker| marker_json(marker)).collect();
-        workbench.write_command_clipboard(gpui::ClipboardItem::new_string(format!("[{}]", markers.join(","))), cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("[{}]", markers.join(","))));
     }
 }
 
-fn copy_marker_messages(workbench: &mut Workbench, markers: &[Arc<Marker>], cx: &gpui::App) {
+fn copy_marker_messages(markers: &[Arc<Marker>], cx: &mut gpui::App) {
     if !markers.is_empty() {
         let messages: Vec<&str> = markers.iter().map(|marker| marker.message.as_str()).collect();
-        workbench.write_command_clipboard(gpui::ClipboardItem::new_string(messages.join("\n")), cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(messages.join("\n")));
     }
 }
 
@@ -402,18 +402,16 @@ impl Workbench {
         });
         // `MARKER_COPY_ACTION_ID` and `MARKER_COPY_MESSAGE_ACTION_ID`: the selected markers, or every marker shown.
         self.commands.register("problems.action.copy", |workbench, _, _, cx| {
-            let markers = workbench.selected_problem_markers();
-            copy_markers(workbench, &markers, cx);
+            copy_markers(&workbench.selected_problem_markers(), cx);
             Outcome::done()
         });
         self.commands.register("problems.action.copyMessage", |workbench, _, _, cx| {
-            let markers = workbench.selected_problem_markers();
-            copy_marker_messages(workbench, &markers, cx);
+            copy_marker_messages(&workbench.selected_problem_markers(), cx);
             Outcome::done()
         });
         self.commands.register("problems.action.copyRelatedInformationMessage", |workbench, _, _, cx| {
             if let Some(message) = workbench.focused_related_message() {
-                workbench.write_command_clipboard(gpui::ClipboardItem::new_string(message), cx);
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(message));
             }
             Outcome::done()
         });
@@ -593,10 +591,10 @@ impl Workbench {
         let related = self.focused_related_message();
         if let Some(menu) = self.context_menu.as_mut() {
             let copied = markers.clone();
-            menu.item_runs.insert("problems.action.copy".into(), Rc::new(move |workbench, _, cx| copy_markers(workbench, &copied, cx)));
-            menu.item_runs.insert("problems.action.copyMessage".into(), Rc::new(move |workbench, _, cx| copy_marker_messages(workbench, &markers, cx)));
+            menu.item_runs.insert("problems.action.copy".into(), Rc::new(move |_, _, cx| copy_markers(&copied, cx)));
+            menu.item_runs.insert("problems.action.copyMessage".into(), Rc::new(move |_, _, cx| copy_marker_messages(&markers, cx)));
             if let Some(message) = related {
-                menu.item_runs.insert("problems.action.copyRelatedInformationMessage".into(), Rc::new(move |workbench, _, cx| workbench.write_command_clipboard(gpui::ClipboardItem::new_string(message.clone()), cx)));
+                menu.item_runs.insert("problems.action.copyRelatedInformationMessage".into(), Rc::new(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(message.clone()))));
             }
         }
     }

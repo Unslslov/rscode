@@ -713,12 +713,10 @@ impl Workbench {
         let password = id == InputId::QuickInput && self.quick_inputs.current().is_some_and(|input| input.password);
         match command {
             "editor.action.clipboardCopyAction" | "editor.action.clipboardCutAction" if selected.is_empty() || password => return Some(Outcome::done()),
-            "editor.action.clipboardCopyAction" | "editor.action.clipboardCutAction" => {
-                self.write_command_clipboard(gpui::ClipboardItem::new_string(selected), cx);
-            }
+            "editor.action.clipboardCopyAction" | "editor.action.clipboardCutAction" => cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected)),
             _ => {}
         }
-        let pasted = self.command_clipboard(cx).and_then(|item| item.text()).unwrap_or_default();
+        let pasted = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
         Some(self.edit_input_box(id, window, cx, |input| match command {
             "undo" => input.undo(false),
             "redo" => input.undo(true),

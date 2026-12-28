@@ -20,7 +20,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2CustomSchemeRegistration, CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    ExecuteScriptCompletedHandler, NavigationCompletedEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
+    NavigationCompletedEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_ERROR, RGN_OR, SetWindowRgn};
@@ -46,11 +46,6 @@ thread_local! {
 /// ships with Windows 10 and 11 but can be missing on an older or stripped install.
 pub fn supported() -> bool {
     SUPPORTED.with(|supported| *supported.get_or_init(|| std::thread::current().name() == Some("main") && runtime_installed()))
-}
-
-pub(crate) fn clipboard_sequence() -> u32 {
-    // SAFETY: this parameterless query reads only the current clipboard sequence number.
-    unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
 }
 
 fn runtime_installed() -> bool {
@@ -106,19 +101,6 @@ impl Host {
     /// Moving an editor between GPUI windows can leave its child HWND in the original window.
     pub(crate) fn belongs_to(&self, window: &Window) -> bool {
         self.parent_window() == Some(gpui_hwnd(window))
-    }
-
-    /// Copy, Cut and Paste in a batch also accept a notebook back layer. Its host is
-    /// reparented under a clip window of the GPUI window. Menu focus keeps `belongs_to`:
-    /// callers there need the host itself to be the child, and an inset is a direct child.
-    pub(crate) fn batch_hosted_in(&self, window: &impl HasWindowHandle) -> bool {
-        let owner = gpui_hwnd(window);
-        let Some(parent) = self.parent_window() else { return false };
-        if parent == owner {
-            return true;
-        }
-        // SAFETY: the clip window is created on this UI thread, the same as the host.
-        unsafe { GetParent(parent) }.ok() == Some(owner)
     }
 
     fn parent_window(&self) -> Option<HWND> {
@@ -179,8 +161,7 @@ impl Host {
         }
     }
 
-    /// Dismissal returned the focus to GPUI. Clear the menu's clip anyway, so the menu's
-    /// edit reaches the page, and let that edit wait if Windows refuses the clear.
+    /// Clear the menu clip even when dismissal returns focus to GPUI.
     pub(crate) fn clear_menu_after_dismissal(&self, window: &Window) {
         if !self.belongs_to(window) {
             return;
@@ -189,7 +170,6 @@ impl Host {
         if self.menu_clip.blocked.get() {
             self.clip_menus(window, &[]);
         }
-        self.menu_clip.await_recovery();
     }
 
     /// A content refresh replaced the document in this host.
@@ -197,26 +177,7 @@ impl Host {
         self.menu_clip.document_replaced();
     }
 
-    pub(crate) fn menu_blocks_input(&self) -> bool {
-        self.menu_clip.blocked.get()
-    }
-
-    /// Resolves `true` once the menu's focus return moved the keyboard into the page, and
-    /// `false` once a dismissal that kept the GPUI focus recovered the clip.
-    pub(crate) fn wait_for_menu_focus(&self, window: &Window) -> Option<futures::channel::oneshot::Receiver<bool>> {
-        if !self.belongs_to(window) {
-            return None;
-        }
-        self.menu_clip.wait_for_focus()
-    }
-
-    /// A native focus return into the page is pending, not only a clip recovery.
-    pub(crate) fn native_menu_focus_pending(&self) -> bool {
-        self.menu_clip.pending_focus.get().is_some()
-    }
-
     pub(crate) fn restore_pending_focus(&self, window: &Window, cx: &gpui::App) {
-        self.menu_clip.release_recovered();
         if self.menu_clip.pending_focus.get().is_none() {
             return;
         }
@@ -278,7 +239,6 @@ fn fit(controller: &ICoreWebView2Controller, frame: RECT) {
 }
 
 pub(super) struct Native {
-    pub(super) document_generation: Option<u64>,
     host: Rc<Host>,
     /// GPUI's window, which gets the keyboard back.
     parent: HWND,
@@ -289,7 +249,7 @@ impl Native {
         let parent = gpui_hwnd(window);
         let host = Rc::new(Host::new(parent));
         create(host.clone(), resources, url);
-        Native { host, parent, document_generation: None }
+        Native { host, parent }
     }
 
     pub(super) fn view(&self) -> View {
@@ -311,7 +271,7 @@ impl Native {
 
     /// Gives the keyboard back to GPUI's window.
     pub(super) fn release_keyboard(&self) {
-        self.host.menu_clip.keyboard_released();
+        self.host.menu_clip.cancel_focus();
         if self.has_keyboard() {
             // SAFETY: GPUI's window, alive while its webviews are.
             let _ = unsafe { SetFocus(Some(self.parent)) };
@@ -342,84 +302,6 @@ impl Native {
             // SAFETY: a live webview on its thread.
             let _ = unsafe { webview.ExecuteScript(&HSTRING::from(script), None::<&ICoreWebView2ExecuteScriptCompletedHandler>) };
         }
-    }
-}
-
-// A dependent paste must not ask the browser to read the live clipboard later.
-// Only confirm an editable target that actually consumed the supplied text.
-const INSERT_VERIFIED_TEXT: &str = r#"((text, generation, issued, expires) => {
-  const frame = document.getElementById('active-frame');
-  if (!frame || frame.dataset.rscodeDocumentGeneration !== String(generation)) return false;
-  const doc = frame.contentDocument;
-  if (!doc?.hasFocus()) return false;
-  let target = doc.activeElement;
-  while (target?.shadowRoot?.activeElement) target = target.shadowRoot.activeElement;
-  if (!target || target.disabled || target.readOnly ||
-      !(target.isContentEditable || target.tagName === 'TEXTAREA' || target.tagName === 'INPUT')) return false;
-  const field = !target.isContentEditable;
-  const before = field ? target.value : target.textContent;
-  const start = target.selectionStart, end = target.selectionEnd;
-  const root = typeof target.getRootNode === 'function' ? target.getRootNode() : doc;
-  // Chromium retargets a selection inside an open shadow tree to the host.
-  // Read that tree's selection, or the composed range, and still require it to sit in the target.
-  const rangeIn = () => {
-    const ranges = [];
-    if (root && root !== doc && typeof root.getSelection === 'function') {
-      const selection = root.getSelection();
-      if (selection?.rangeCount === 1) ranges.push(selection.getRangeAt(0));
-    }
-    const selection = doc.getSelection?.();
-    if (typeof selection?.getComposedRanges === 'function') {
-      const composed = root && root !== doc ? selection.getComposedRanges({ shadowRoots: [root] }) : selection.getComposedRanges();
-      if (composed?.[0]) ranges.push(composed[0]);
-    }
-    if (selection?.rangeCount === 1) ranges.push(selection.getRangeAt(0));
-    return ranges.find(range => target.contains(range.commonAncestorContainer)) ?? null;
-  };
-  const collapsed = range => range.collapsed === true || (range.collapsed == null && range.startOffset === range.endOffset);
-  let expected = field && start != null ? before.slice(0, start) + text + before.slice(end) : null;
-  let selected = field && start !== end;
-  if (!field) {
-    const range = rangeIn();
-    if (!range) return false;
-    selected = !collapsed(range);
-    const left = doc.createRange(), right = doc.createRange();
-    left.selectNodeContents(target);
-    left.setEnd(range.startContainer, range.startOffset);
-    right.selectNodeContents(target);
-    right.setStart(range.endContainer, range.endOffset);
-    expected = left.toString() + text + right.toString();
-  }
-  // Date.now and SystemTime both use Unix milliseconds on this machine. Fail
-  // closed on clock rollback and check again just before the synchronous edit.
-  const now = Date.now();
-  if (now < issued || now >= expires || performance.timeOrigin + performance.now() >= expires) return false;
-  const accepted = doc.execCommand('insertText', false, text);
-  const after = field ? target.value : target.textContent;
-  const afterRange = field ? null : rangeIn();
-  const replaced = selected && (field ? target.selectionStart === target.selectionEnd : !!afterRange && collapsed(afterRange));
-  if (expected !== null && after === expected && (after !== before || replaced)) return true;
-  // A transformed edit or missing acknowledgement is not proof of a refusal.
-  return !accepted && before === after ? false : null;
-})"#;
-
-impl Webview {
-    pub(crate) fn paste_verified_text(&self, text: &str, limit: std::time::Duration) -> Option<futures::channel::oneshot::Receiver<Option<bool>>> {
-        let webview = self.native.host.webview.borrow().clone()?;
-        let generation = self.native.document_generation?;
-        self.native.take_keyboard();
-        let issued = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
-        let expires = issued + limit.as_millis();
-        let script = format!("{INSERT_VERIFIED_TEXT}({}, {generation}, {issued}, {expires})", serde_json::json!(text));
-        let (sender, receiver) = futures::channel::oneshot::channel();
-        let completed = ExecuteScriptCompletedHandler::create(Box::new(move |status, result| {
-            let confirmed = status.ok().and_then(|_| result.parse::<bool>().ok());
-            let _ = sender.send(confirmed);
-            Ok(())
-        }));
-        // SAFETY: the WebView2 interface is live on its UI thread. The handler owns its sender.
-        unsafe { webview.ExecuteScript(&HSTRING::from(script), &completed) }.ok()?;
-        Some(receiver)
     }
 }
 
@@ -711,9 +593,6 @@ struct MenuClip {
     pending_focus: Cell<Option<HWND>>,
     /// The pending focus is the menu's return rather than an explicit panel focus request.
     menu_return: Cell<bool>,
-    /// A dismissal kept the GPUI focus while the clip clear failed: waiters need recovery only.
-    awaiting_recovery: Cell<bool>,
-    focus_waiters: RefCell<Vec<futures::channel::oneshot::Sender<bool>>>,
     delayed_retry: Cell<bool>,
     region: RefCell<Option<(RECT, Vec<RECT>)>>,
 }
@@ -723,65 +602,21 @@ impl MenuClip {
         current == parent || self.pending_focus.get() == Some(current)
     }
 
-    fn wait_for_focus(&self) -> Option<futures::channel::oneshot::Receiver<bool>> {
-        if self.pending_focus.get().is_none() && !self.awaiting_recovery.get() {
-            return None;
-        }
-        let (sender, receiver) = futures::channel::oneshot::channel();
-        let mut waiters = self.focus_waiters.borrow_mut();
-        waiters.retain(|waiter| !waiter.is_canceled());
-        waiters.push(sender);
-        Some(receiver)
-    }
-
     fn cancel_focus(&self) {
         self.pending_focus.set(None);
         self.menu_return.set(false);
-        self.awaiting_recovery.set(false);
-        self.focus_waiters.borrow_mut().clear();
     }
 
-    /// A routine keyboard release cancels a native focus return. An edit waiting only for the
-    /// clip after a GPUI focus dismissal moves no focus, so it keeps waiting.
-    fn keyboard_released(&self) {
-        if !self.awaiting_recovery.get() {
-            self.cancel_focus();
-        }
-    }
-
-    /// Only a still blocked host without a native focus request owes its menu edits a recovery.
-    fn await_recovery(&self) {
-        if self.pending_focus.get().is_none() {
-            self.awaiting_recovery.set(self.blocked.get());
-        }
-    }
-
-    fn release_recovered(&self) {
-        if self.awaiting_recovery.get() && !self.blocked.get() {
-            self.awaiting_recovery.set(false);
-            for waiter in self.focus_waiters.take() {
-                let _ = waiter.send(false);
-            }
-        }
-    }
-
-    /// Waiting menu edits and the menu's focus return were the previous document's, so the
-    /// replacement receives neither. An explicit request to focus the panel still applies.
+    // A replacement loses the old menu return but keeps explicit panel focus requests.
     fn document_replaced(&self) {
-        if self.menu_return.get() || self.awaiting_recovery.get() {
+        if self.menu_return.get() {
             self.cancel_focus();
-        } else {
-            self.focus_waiters.borrow_mut().clear();
         }
     }
 
     fn restore_focus(&self, eligible: bool, move_focus: impl FnOnce()) {
         if self.take_pending_focus(eligible) {
-            let waiting = self.focus_waiters.take();
             move_focus();
-            for waiter in waiting {
-                let _ = waiter.send(true);
-            }
         }
     }
 
@@ -855,121 +690,24 @@ fn a_sibling_focused_before_the_request_does_not_cancel_it() {
 }
 
 #[test]
-fn a_render_time_keyboard_release_keeps_a_recovery_only_edit() {
-    let clip = MenuClip::default();
-    clip.blocked.set(true);
-    clip.await_recovery();
-    let mut waiter = clip.wait_for_focus().unwrap();
-    // update_webview_panels releases the keyboard of pages GPUI keeps the focus from.
-    clip.keyboard_released();
-    clip.blocked.set(false);
-    clip.release_recovered();
-    assert_eq!(waiter.try_recv().unwrap(), Some(false), "the edit still runs after recovery");
-
-    // A native focus return is still cancelled by the release.
-    clip.blocked.set(true);
-    clip.pending_focus.set(Some(HWND::default()));
-    let mut waiter = clip.wait_for_focus().unwrap();
-    clip.keyboard_released();
-    assert!(waiter.try_recv().is_err());
-    assert!(clip.pending_focus.get().is_none());
-}
-
-#[test]
-fn a_gpui_focus_dismissal_lets_menu_edits_wait_for_clip_recovery_without_moving_focus() {
-    let clip = MenuClip::default();
-    // The clear succeeded at dismissal: the edit runs at once.
-    clip.await_recovery();
-    assert!(clip.wait_for_focus().is_none());
-
-    // Windows refused the clear: the edit waits for recovery, not for a focus return.
-    clip.blocked.set(true);
-    clip.await_recovery();
-    let mut waiter = clip.wait_for_focus().expect("the menu edit waits for the clip");
-    clip.release_recovered();
-    assert_eq!(waiter.try_recv().unwrap(), None, "still blocked");
-    clip.blocked.set(false);
-    clip.restore_focus(true, || panic!("GPUI kept the focus"));
-    clip.release_recovered();
-    assert_eq!(waiter.try_recv().unwrap(), Some(false), "recovered without a native focus return");
-    assert!(clip.wait_for_focus().is_none());
-
-    // A new menu or a refreshed document drops the waiting edit.
-    clip.blocked.set(true);
-    clip.await_recovery();
-    let mut waiter = clip.wait_for_focus().unwrap();
-    clip.document_replaced();
-    assert!(waiter.try_recv().is_err());
-    assert!(!clip.awaiting_recovery.get());
-}
-
-#[test]
 fn a_content_refresh_drops_the_menu_return_but_keeps_an_explicit_panel_focus() {
     let clip = MenuClip::default();
     clip.blocked.set(true);
     // The menu's return: the refreshed document must not receive it after recovery.
     clip.pending_focus.set(Some(HWND::default()));
     clip.menu_return.set(true);
-    let mut waiter = clip.wait_for_focus().unwrap();
     clip.document_replaced();
-    assert!(waiter.try_recv().is_err(), "a waiting menu edit is cancelled");
     clip.blocked.set(false);
     clip.restore_focus(true, || panic!("the old document's menu return reached the replacement"));
 
-    // An explicit request to focus the panel survives. Only the old document's edit is cancelled.
+    // An explicit request to focus the panel survives.
     clip.blocked.set(true);
     clip.pending_focus.set(Some(HWND::default()));
-    let mut waiter = clip.wait_for_focus().unwrap();
     clip.document_replaced();
-    assert!(waiter.try_recv().is_err());
     clip.blocked.set(false);
     let restored = Cell::new(false);
     clip.restore_focus(true, || restored.set(true));
     assert!(restored.get(), "the explicit panel focus is restored after recovery");
-}
-
-#[test]
-fn clipboard_waits_for_menu_recovery_and_cancels_on_replacement() {
-    let clip = MenuClip::default();
-    assert!(clip.wait_for_focus().is_none());
-    clip.blocked.set(true);
-    clip.pending_focus.set(Some(HWND::default()));
-    drop(clip.wait_for_focus().unwrap());
-    let mut child = clip.wait_for_focus().unwrap();
-    assert_eq!(clip.focus_waiters.borrow().len(), 1);
-    clip.restore_focus(true, || panic!("still blocked"));
-    assert_eq!(child.try_recv().unwrap(), None);
-    clip.blocked.set(false);
-    clip.restore_focus(true, || assert_eq!(child.try_recv().unwrap(), None));
-    assert_eq!(child.try_recv().unwrap(), Some(true));
-    clip.restore_focus(true, || panic!("already restored"));
-
-    clip.pending_focus.set(Some(HWND::default()));
-    let mut stale = clip.wait_for_focus().unwrap();
-    clip.restore_focus(false, || panic!("focus moved"));
-    assert!(stale.try_recv().is_err());
-    clip.pending_focus.set(Some(HWND::default()));
-    let mut replaced = clip.wait_for_focus().unwrap();
-    clip.update(true, RECT::default(), std::iter::empty(), |_| {}, |_| true);
-    assert!(replaced.try_recv().is_err());
-}
-
-#[test]
-fn clipboard_timeout_does_not_cancel_focus_or_a_later_waiter() {
-    let clip = MenuClip::default();
-    let frame = RECT { right: 100, bottom: 200, ..RECT::default() };
-    clip.update(true, frame, [frame].into_iter(), |_| {}, |_| true);
-    clip.update(false, frame, std::iter::empty(), |_| {}, |_| false);
-    clip.pending_focus.set(Some(HWND::default()));
-    let expired = clip.wait_for_focus().unwrap();
-    let mut later = clip.wait_for_focus().unwrap();
-    drop(expired);
-    clip.update(false, frame, std::iter::empty(), |_| {}, |_| true);
-    let restored = Cell::new(false);
-    clip.restore_focus(true, || restored.set(true));
-    assert!(restored.get());
-    assert_eq!(later.try_recv().unwrap(), Some(true));
-    clip.restore_focus(true, || panic!("duplicate focus return"));
 }
 
 #[test]
@@ -1089,37 +827,6 @@ fn physical(window: &Window, bounds: Bounds<Pixels>) -> RECT {
     RECT { left, top, right: left + value(bounds.size.width).max(1), bottom: top + value(bounds.size.height).max(1) }
 }
 
-#[test]
-fn batch_routing_accepts_a_notebook_clip_only_under_its_own_window() {
-    use raw_window_handle::{Win32WindowHandle, WindowHandle};
-    use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
-
-    struct TestWindow(HWND);
-    impl HasWindowHandle for TestWindow {
-        fn window_handle(&self) -> Result<WindowHandle<'_>, raw_window_handle::HandleError> {
-            let hwnd = std::num::NonZeroIsize::new(self.0.0 as isize).unwrap();
-            // SAFETY: this test owns the live HWND for the lifetime of the borrow.
-            Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(Win32WindowHandle::new(hwnd))) })
-        }
-    }
-    impl Drop for TestWindow {
-        fn drop(&mut self) {
-            // SAFETY: created on this thread. DestroyWindow also releases the hidden children.
-            unsafe { DestroyWindow(self.0) }.unwrap();
-        }
-    }
-
-    let owner = TestWindow(child_window(HWND_MESSAGE));
-    let other = TestWindow(child_window(HWND_MESSAGE));
-    let clip = child_window(owner.0);
-    let host = Host::new(clip);
-    assert_eq!(host.parent_window(), Some(clip));
-    assert_ne!(host.parent_window(), Some(owner.0));
-    assert!(host.batch_hosted_in(&owner));
-    assert!(!host.batch_hosted_in(&other));
-    assert!(Host::new(owner.0).batch_hosted_in(&owner));
-}
-
 /// A hidden child window of `parent`.
 fn child_window(parent: HWND) -> HWND {
     static REGISTER: Once = Once::new();
@@ -1139,7 +846,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
-fn gpui_hwnd(window: &impl HasWindowHandle) -> HWND {
+fn gpui_hwnd(window: &Window) -> HWND {
     let handle = HasWindowHandle::window_handle(window).expect("an open window has a handle");
     let RawWindowHandle::Win32(handle) = handle.as_raw() else { unreachable!("GPUI on Windows has Win32 handles") };
     HWND(handle.hwnd.get() as *mut std::ffi::c_void)

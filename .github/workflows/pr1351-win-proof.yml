@@ -38,6 +38,9 @@ jobs:
           $path = '.github/actions/setup/test-packages.ts'
           $src = [IO.File]::ReadAllText($path).Replace("join(root, 'node_modules', name);", "join(root, 'node_modules', name).replaceAll(String.fromCharCode(92), '/');")
           [IO.File]::WriteAllText($path, $src)
+          $setup = '.github/actions/setup/action.yml'
+          $action = [IO.File]::ReadAllText($setup).Replace('git clone --branch 1.151.0 --depth 1 --filter=blob:none --sparse https://github.com/microsoft/vscode upstream','mkdir upstream && curl -fsSL --retry 4 https://codeload.github.com/microsoft/vscode/tar.gz/refs/tags/1.151.0 -o ../vscode.tar.gz && tar xzf ../vscode.tar.gz --strip-components=1 -C upstream').Replace('git -C upstream sparse-checkout set src/vs extensions','test -d upstream/src/vs')
+          [IO.File]::WriteAllText($setup, $action)
       - uses: ./.github/actions/setup
         with:
           save-rust-cache: false
@@ -53,7 +56,7 @@ jobs:
       - name: Prepare Windows test paths
         shell: pwsh
         run: |
-          git restore -- .github/actions/setup/test-packages.ts
+          git restore -- .github/actions/setup
           git diff --exit-code
           if ($LASTEXITCODE) { exit 1 }
           $tmp = $env:RUNNER_TEMP.Substring(0, 1).ToLower() + $env:RUNNER_TEMP.Substring(1) + '\tests'

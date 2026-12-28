@@ -19,15 +19,21 @@ jobs:
         run: git config --global core.autocrlf false && git config --global core.eol lf && git config --global core.longpaths true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 5
+          fetch-depth: 8
           persist-credentials: false
       - name: Verify the two revisions
         shell: bash
         run: |
           git cat-file -e "$BASE^{commit}"
-          test "$(git rev-parse HEAD^)" = "$HEAD_REV"
+          git cat-file -e "$HEAD_REV^{commit}"
           git diff --check "$BASE" "$HEAD_REV"
           git switch --detach "$HEAD_REV"
+      - name: Pass POSIX paths to Git Bash tar on Windows
+        shell: pwsh
+        run: |
+          $path = '.github/actions/setup/test-packages.ts'
+          $src = [IO.File]::ReadAllText($path).Replace("join(root, 'node_modules', name);", "join(root, 'node_modules', name).replaceAll(String.fromCharCode(92), '/');")
+          [IO.File]::WriteAllText($path, $src)
       - uses: ./.github/actions/setup
         with:
           save-rust-cache: false
@@ -36,6 +42,9 @@ jobs:
       - name: Prepare Windows test paths
         shell: pwsh
         run: |
+          git restore -- .github/actions/setup/test-packages.ts
+          git diff --exit-code
+          if ($LASTEXITCODE) { exit 1 }
           $tmp = $env:RUNNER_TEMP.Substring(0, 1).ToLower() + $env:RUNNER_TEMP.Substring(1) + '\tests'
           New-Item -ItemType Directory -Force $tmp | Out-Null
           "TMP=$tmp" >> $env:GITHUB_ENV

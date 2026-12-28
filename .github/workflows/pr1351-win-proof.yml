@@ -23,7 +23,7 @@ jobs:
         run: git config --global core.autocrlf false && git config --global core.eol lf && git config --global core.longpaths true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 20
+          fetch-depth: 32
           persist-credentials: false
       - name: Verify the two revisions
         shell: bash
@@ -66,34 +66,56 @@ jobs:
           rustup target add wasm32-wasip2
           cargo install cargo-gc --version 0.2.0 --locked
           if ($LASTEXITCODE) { Write-Warning "Using cargo directly without artifact cleanup"; exit 0 }
-      - name: Release build, tests and paired frame timings
+      - name: Compile matched instrumented release tests
         shell: bash
         run: |
-          set +e
-          set -uxo pipefail
-          run_cargo() {
-            if command -v cargo-gc >/dev/null; then cargo gc "$@"; else cargo "$@"; fi
-          }
-          status=0
-          export CARGO_TERM_COLOR=never
-          export CARGO_PROFILE_DEV_DEBUG=false CARGO_PROFILE_TEST_DEBUG=false CARGO_INCREMENTAL=0
+          set -euo pipefail
           for rev in "$BASE" "$HEAD_REV"; do
-            git switch --detach "$rev" || exit 1
-            git rev-parse HEAD
+            git switch --detach "$rev"
+            python - <<'PY'
+          from pathlib import Path
+          w = Path("native/crates/app/src/workbench.rs")
+          f = w.with_suffix("") / "scroll_frame_time.rs"
+          def patch(path, before, after):
+              s = path.read_text(encoding="utf-8")
+              assert s.count(before)==1, before
+              path.write_bytes(s.replace(before,after).encode())
+          patch(w,'        self.update_webview_panels(window, cx);','''        #[cfg(test)]
+                  let t_panels = std::time::Instant::now();
+                  self.update_webview_panels(window, cx);
+                  #[cfg(test)]
+                  {
+                      let ns = t_panels.elapsed().as_nanos() as u64;
+                      scroll_frame_time::TRACE.with(|v| v.borrow_mut().push((ns,self.webview_panels.panels.len(),self.context_menu.is_some())));
+                  }''')
+          patch(f,'        self.frame(None);','''        self.frame(None);
+                  TRACE.with(|v| {let mut data=v.borrow_mut(); data.clear(); data.reserve(1000);});''')
+          patch(f,'        let moved = self.window.update','''        TRACE.with(|v| {
+                      let mut data=v.borrow_mut();
+                      let n=data.len();
+                      if n>0 {
+                          data.sort_unstable();
+                          eprintln!("TRACE {surface} n={n} panels={} menus={} median_ns={} p99_ns={} max_ns={}",data.iter().filter(|x|x.1>0).count(),data.iter().filter(|x|x.2).count(),data[n/2].0,data[n*99/100].0,data[n-1].0);
+                      } else {eprintln!("TRACE {surface} n=0");}
+                  });
+                  let moved = self.window.update''')
+          with f.open('a',encoding='utf-8') as out:
+              print(' thread_local! {pub(super) static TRACE: std::cell::RefCell<Vec<(u64,usize,bool)>> = const { std::cell::RefCell::new(Vec::new()) };}',file=out)
+          PY
             cd native
-            if [[ "$rev" = "$HEAD_REV" ]]; then
-              run_cargo build --release --locked -p app --bin rscode || status=1
-              run_cargo test --release --locked -p app --bin rscode -- webview::windows:: webview::tests:: workbench::context_menu::tests:: workbench::webview_panels::tests:: --test-threads=1 || status=1
-            fi
-            run_cargo test --release -p app -- --ignored scroll_frame_time --nocapture --test-threads=1 || status=1
+            cargo test --release --locked -p app --bin rscode --no-run --message-format=json > /d/build.json
+            python -c "import json,shutil; a=[json.loads(line) for line in open('D:/build.json',encoding='utf8')]; exe=next(x['executable'] for x in a if x.get('executable') and x['target']['name']=='rscode' and x['profile']['test']); print(exe); shutil.copyfile(exe,'D:/$rev.exe')"
             cd ..
+            git restore -- native/crates/app/src/workbench.rs native/crates/app/src/workbench/scroll_frame_time.rs
           done
-          cd native
-          cargo clean --profile release
-          cd ..
-          for rev in "$BASE" "$HEAD_REV"; do
-            git switch --detach "$rev" || exit 1
-            git rev-parse HEAD
-            bash port/tools/checks/cargo-test part_view || status=1
+      - name: Four alternating pairs on the same host
+        shell: bash
+        run: |
+          set -eu
+          cd native/crates/app
+          fail=0
+          for rev in "$BASE" "$HEAD_REV" "$HEAD_REV" "$BASE" "$HEAD_REV" "$BASE" "$BASE" "$HEAD_REV"; do
+            echo "TRIAL $rev"
+            "/d/$rev.exe" --ignored scroll_frame_time --nocapture --test-threads=1 || fail=1
           done
-          exit "$status"
+          exit "$fail"

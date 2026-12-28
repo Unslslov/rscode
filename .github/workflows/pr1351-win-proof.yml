@@ -81,26 +81,34 @@ jobs:
               assert s.count(before)==1, before
               path.write_bytes(s.replace(before,after).encode())
           patch(w,'        self.update_webview_panels(window, cx);','''        #[cfg(test)]
-                  let t_panels = std::time::Instant::now();
-                  self.update_webview_panels(window, cx);
-                  #[cfg(test)]
-                  {
-                      let ns = t_panels.elapsed().as_nanos() as u64;
-                      scroll_frame_time::TRACE.with(|v| v.borrow_mut().push((ns,self.webview_panels.panels.len(),self.context_menu.is_some())));
-                  }''')
+                  let skip = scroll_frame_time::SKIP.with(|v| v.get()) && self.webview_panels.panels.is_empty() && self.context_menu.is_none();
+                  #[cfg(not(test))]
+                  let skip = false;
+                  if !skip { self.update_webview_panels(window, cx); }''')
           patch(f,'        self.frame(None);','''        self.frame(None);
+                  SKIP.with(|v|v.set(std::env::var("SKIP_EMPTY").unwrap()=="1"));
                   TRACE.with(|v| {let mut data=v.borrow_mut(); data.clear(); data.reserve(1000);});''')
+          patch(f,'                let start = Instant::now();','''                window.reset_layout_stats();
+                          let start = Instant::now();''')
+          patch(f,'                window.draw(cx).clear(cx);\n                start.elapsed().as_secs_f64() * 1000.','''                let dispatch=start.elapsed();
+                          let arena=window.draw(cx);
+                          let drawn=start.elapsed();
+                          arena.clear(cx);
+                          let total=start.elapsed();
+                          let x=window.layout_stats();
+                          TRACE.with(|v|v.borrow_mut().push([total,dispatch,drawn-dispatch,total-drawn,x.build_time,x.prepaint_time,x.paint_time,x.compute_layout_time,x.shape_time].map(|d|d.as_nanos() as u64)));
+                          total.as_secs_f64()*1000.''')
           patch(f,'        let moved = self.window.update','''        TRACE.with(|v| {
                       let mut data=v.borrow_mut();
-                      let n=data.len();
-                      if n>0 {
-                          data.sort_unstable();
-                          eprintln!("TRACE {surface} n={n} panels={} menus={} median_ns={} p99_ns={} max_ns={}",data.iter().filter(|x|x.1>0).count(),data.iter().filter(|x|x.2).count(),data[n/2].0,data[n*99/100].0,data[n-1].0);
-                      } else {eprintln!("TRACE {surface} n=0");}
+                      data.sort_unstable();
+                      for (tag,range) in [("middle",270..330),("tail",594..600)] {
+                          let mean:Vec<u64>=(0..9).map(|i|data[range.clone()].iter().map(|x|x[i]).sum::<u64>()/range.len() as u64).collect();
+                          eprintln!("PHASE {surface} {tag} {mean:?}");
+                      }
                   });
                   let moved = self.window.update''')
           with f.open('a',encoding='utf-8') as out:
-              print(' thread_local! {pub(super) static TRACE: std::cell::RefCell<Vec<(u64,usize,bool)>> = const { std::cell::RefCell::new(Vec::new()) };}',file=out)
+              print(' thread_local! {pub(super) static SKIP: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; static TRACE: std::cell::RefCell<Vec<[u64;9]>> = const { std::cell::RefCell::new(Vec::new()) };}',file=out)
           PY
             cd native
             cargo test --release --locked -p app --bin rscode --no-run --message-format=json > /d/build.json
@@ -108,14 +116,16 @@ jobs:
             cd ..
             git restore -- native/crates/app/src/workbench.rs native/crates/app/src/workbench/scroll_frame_time.rs
           done
-      - name: Four alternating pairs on the same host
+      - name: Frame phase breakdown and empty-panel ablation
         shell: bash
         run: |
           set -eu
           cd native/crates/app
           fail=0
-          for rev in "$BASE" "$HEAD_REV" "$HEAD_REV" "$BASE" "$HEAD_REV" "$BASE" "$BASE" "$HEAD_REV"; do
-            echo "TRIAL $rev"
-            "/d/$rev.exe" --ignored scroll_frame_time --nocapture --test-threads=1 || fail=1
+          for pair in "$BASE:0" "$HEAD_REV:0" "$HEAD_REV:1" "$BASE:1" "$BASE:1" "$HEAD_REV:1" "$HEAD_REV:0" "$BASE:0"; do
+            rev="${pair%:*}"
+            export SKIP_EMPTY="${pair#*:}"
+            echo "TRIAL $rev $SKIP_EMPTY"
+            "/d/$rev.exe" --ignored ::editor_scroll_frame_time ::editor_beside_expanded_explorer_scroll_frame_time ::decorated_editor_scroll_frame_time ::notebook_scroll_frame_time ::problems_scroll_frame_time ::editor_among_notebook_tabs_scroll_frame_time --nocapture --test-threads=1 || fail=1
           done
           exit "$fail"

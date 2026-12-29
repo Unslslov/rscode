@@ -20,7 +20,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2CustomSchemeRegistration, CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    NavigationCompletedEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
+    FocusChangedEventHandler, NavigationCompletedEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_ERROR, RGN_OR, SetWindowRgn};
@@ -69,6 +69,7 @@ pub struct Host {
     /// The frame last set, in the parent's physical pixels.
     frame: Cell<Option<RECT>>,
     menu_clip: MenuClip,
+    pub(crate) handoff: FocusHandoff,
     /// Visibility requested by layout, independent of temporary menu clipping failures.
     placed: Cell<bool>,
     /// The webview was dropped: a controller arriving later is closed at once.
@@ -77,7 +78,7 @@ pub struct Host {
 
 impl Host {
     fn new(parent: HWND) -> Self {
-        Self { hwnd: child_window(parent), controller: RefCell::default(), webview: RefCell::default(), frame: Cell::default(), menu_clip: MenuClip::default(), placed: Cell::default(), closed: Cell::default() }
+        Self { hwnd: child_window(parent), controller: RefCell::default(), webview: RefCell::default(), frame: Cell::default(), menu_clip: MenuClip::default(), handoff: FocusHandoff::default(), placed: Cell::default(), closed: Cell::default() }
     }
 
     fn move_to(&self, frame: RECT) {
@@ -114,9 +115,13 @@ impl Host {
         if menus.is_empty() && !self.menu_clip.blocked.get() && self.menu_clip.region.borrow().is_none() {
             return;
         }
+        self.clip_menus_for_hwnd(gpui_hwnd(window), window.scale_factor(), menus);
+    }
+
+    fn clip_menus_for_hwnd(&self, parent: HWND, scale: f32, menus: &[Bounds<Pixels>]) {
         let Some(frame) = self.frame.get() else { return };
-        let open = !menus.is_empty() && self.belongs_to(window);
-        let holes = menus.iter().filter_map(|menu| menu_cutout(frame, physical(window, *menu)));
+        let open = !menus.is_empty() && self.parent_window() == Some(parent);
+        let holes = menus.iter().filter_map(|menu| menu_cutout(frame, physical_at_scale(scale, *menu)));
         let was_hidden = self.menu_clip.hidden.get();
         self.menu_clip.update(open, frame, holes, |enabled| {
             // SAFETY: this live child belongs to the host on the window thread.
@@ -156,8 +161,19 @@ impl Host {
     }
 
     pub(crate) fn cancel_pending_focus_for(&self, target: &View) {
-        if self.menu_clip.pending_focus.get().is_some() && self.parent_window().is_some_and(|parent| Some(parent) == target.parent_window()) {
+        if self.parent_window().is_some_and(|parent| Some(parent) == target.parent_window()) {
             self.menu_clip.cancel_focus();
+            self.handoff.superseded_by.replace((self.hwnd != target.hwnd).then(|| Rc::downgrade(target)));
+        }
+    }
+
+    // A sibling can lose and regain the same HWND before the next page poll. Cancel
+    // its superseding request on the native transition, before a retry paint can steal focus.
+    fn got_focus(&self) {
+        if let Some(target) = self.handoff.superseded_by.take().and_then(|host| host.upgrade())
+            && !target.closed.get() && self.parent_window().is_some_and(|parent| Some(parent) == target.parent_window())
+        {
+            target.menu_clip.cancel_focus();
         }
     }
 
@@ -366,7 +382,7 @@ fn data_folder() -> HSTRING {
     }
 }
 
-fn attach(host: &Host, environment: &ICoreWebView2Environment, controller: ICoreWebView2Controller, resources: Rc<Resources>, url: String) -> windows::core::Result<()> {
+fn attach(host: &Rc<Host>, environment: &ICoreWebView2Environment, controller: ICoreWebView2Controller, resources: Rc<Resources>, url: String) -> windows::core::Result<()> {
     // SAFETY: WebView2 calls on GPUI's main thread, the thread of every object here.
     unsafe {
         if host.closed.get() {
@@ -389,6 +405,18 @@ fn attach(host: &Host, environment: &ICoreWebView2Environment, controller: ICore
             }
         }
         let mut token = 0;
+        // A focus transition in the controller is newer than an earlier panel request.
+        // The host page polls focus, so its delayed message alone cannot prove this.
+        let focus_host = Rc::downgrade(host);
+        controller.add_GotFocus(
+            &FocusChangedEventHandler::create(Box::new(move |_, _| {
+                if let Some(host) = focus_host.upgrade() {
+                    host.got_focus();
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
         let requested_environment = environment.clone();
         let requested_resources = resources.clone();
         webview.add_WebResourceRequested(
@@ -581,6 +609,37 @@ impl ClipView {
     }
 }
 
+/// GPUI does not see a click inside WebView2's child HWND. Until the page reports
+/// did-focus, the previous GPUI handle can therefore still appear focused.
+#[derive(Default)]
+pub(crate) struct FocusHandoff {
+    gpui: RefCell<Option<gpui::WeakFocusHandle>>,
+    superseded_by: RefCell<Option<std::rc::Weak<Host>>>,
+}
+
+impl FocusHandoff {
+    pub(crate) fn accepts_report(&self, has_keyboard: bool, focus: Option<&gpui::FocusHandle>) -> bool {
+        if !has_keyboard || self.superseded_by.borrow().is_some() || focus.is_some_and(|focus| self.gpui.borrow().as_ref().is_none_or(|handle| handle != focus)) {
+            return false;
+        }
+        self.gpui.take();
+        true
+    }
+
+    pub(crate) fn release_on_render(&self, focus: Option<&gpui::FocusHandle>, menu_open: bool) -> bool {
+        let mut previous = self.gpui.borrow_mut();
+        let Some(focus) = focus else {
+            *previous = None;
+            return false;
+        };
+        if previous.as_ref().is_some_and(|handle| handle == focus) {
+            return menu_open;
+        }
+        *previous = Some(focus.downgrade());
+        true
+    }
+}
+
 /// Input follows the menu even when Windows rejects a region change. Cache only the region
 /// Windows accepted so a later paint can retry, including after dismissal.
 #[derive(Default)]
@@ -670,129 +729,12 @@ impl MenuClip {
     }
 }
 
-#[test]
-fn a_menu_outside_the_host_window_cannot_block_input_or_cut_a_hole() {
-    let clip = MenuClip::default();
-    let frame = RECT { right: 100, bottom: 200, ..RECT::default() };
-    clip.update(false, frame, [frame].into_iter(), |_| panic!("unexpected input change"), |_| panic!("unexpected region change"));
-}
-
-#[test]
-fn a_sibling_focused_before_the_request_does_not_cancel_it() {
-    let clip = MenuClip::default();
-    let sibling = HWND(std::ptr::without_provenance_mut(1));
-    let parent = HWND(std::ptr::without_provenance_mut(2));
-    let other = HWND(std::ptr::without_provenance_mut(3));
-    clip.pending_focus.set(Some(sibling));
-    assert!(clip.focus_unchanged(sibling, parent));
-    assert!(clip.focus_unchanged(parent, parent));
-    assert!(!clip.focus_unchanged(other, parent));
-}
-
-#[test]
-fn a_content_refresh_drops_the_menu_return_but_keeps_an_explicit_panel_focus() {
-    let clip = MenuClip::default();
-    clip.blocked.set(true);
-    // The menu's return: the refreshed document must not receive it after recovery.
-    clip.pending_focus.set(Some(HWND::default()));
-    clip.menu_return.set(true);
-    clip.document_replaced();
-    clip.blocked.set(false);
-    clip.restore_focus(true, || panic!("the old document's menu return reached the replacement"));
-
-    // An explicit request to focus the panel survives.
-    clip.blocked.set(true);
-    clip.pending_focus.set(Some(HWND::default()));
-    clip.document_replaced();
-    clip.blocked.set(false);
-    let restored = Cell::new(false);
-    clip.restore_focus(true, || restored.set(true));
-    assert!(restored.get(), "the explicit panel focus is restored after recovery");
-}
-
-#[test]
-fn a_recovered_host_returns_focus_once_unless_focus_moved() {
-    for eligible in [true, false] {
-        let clip = MenuClip::default();
-        let frame = RECT { right: 100, bottom: 200, ..RECT::default() };
-        clip.update(true, frame, [frame].into_iter(), |_| {}, |_| true);
-        for _ in 0..2 {
-            clip.update(false, frame, std::iter::empty(), |_| {}, |_| false);
-        }
-        clip.pending_focus.set(clip.blocked.get().then_some(HWND::default()));
-        assert!(!clip.take_pending_focus(eligible));
-        clip.update(false, frame, std::iter::empty(), |enabled| assert!(enabled), |_| true);
-        assert!(!MenuClip::default().take_pending_focus(true));
-        assert_eq!(clip.take_pending_focus(true), eligible);
-        assert!(!clip.take_pending_focus(true));
-    }
-}
-
-#[test]
-fn failed_menu_region_changes_hide_the_panel_until_recovery() {
-    let clip = MenuClip::default();
-    let frame = RECT { right: 100, bottom: 200, ..RECT::default() };
-    let hole = RECT { right: 50, ..frame };
-    let unchanged = |_| panic!("unexpected change to input");
-    clip.update(true, frame, [hole].into_iter(), |enabled| assert!(!enabled), |_| false);
-    assert!(clip.hidden.get());
-    clip.update(true, frame, [hole].into_iter(), unchanged, |holes| holes == [hole]);
-    assert!(!clip.hidden.get());
-    assert!(clip.region.borrow().is_some());
-    clip.update(true, frame, [hole, frame].into_iter(), unchanged, |_| false);
-    assert!(clip.hidden.get());
-    clip.update(true, frame, [hole].into_iter(), unchanged, |_| panic!("already installed"));
-    assert!(!clip.hidden.get());
-    clip.update(true, frame, [hole, frame].into_iter(), unchanged, |_| false);
-    assert!(clip.retry_next_frame());
-    for _ in 0..4 {
-        clip.update(true, frame, [hole, frame].into_iter(), unchanged, |_| false);
-    }
-    assert!(!clip.retry_next_frame());
-    assert!(clip.schedule_retry());
-    assert!(!clip.schedule_retry());
-    assert!(clip.take_retry());
-    clip.update(false, frame, std::iter::empty(), unchanged, |_| false);
-    assert!(clip.hidden.get() && clip.blocked.get() && clip.retry_next_frame());
-    assert!(clip.region.borrow().is_some());
-    for _ in 0..4 {
-        clip.update(false, frame, std::iter::empty(), unchanged, |_| false);
-    }
-    assert!(!clip.retry_next_frame());
-    assert!(clip.schedule_retry());
-    assert!(!clip.schedule_retry());
-    for _ in 0..3 {
-        assert!(clip.take_retry());
-        assert!(!clip.take_retry());
-        clip.update(false, frame, std::iter::empty(), unchanged, |_| false);
-        assert!(clip.schedule_retry());
-        assert!(!clip.schedule_retry());
-    }
-    clip.update(false, frame, std::iter::empty(), |enabled| assert!(enabled), |holes| holes.is_empty());
-    assert!(!clip.take_retry());
-    assert!(!clip.schedule_retry());
-    assert!(!clip.delayed_retry.get());
-    assert!(!clip.hidden.get() && !clip.blocked.get() && !clip.retry_next_frame());
-    assert!(clip.region.borrow().is_none());
-}
-
 fn menu_cutout(frame: RECT, menu: RECT) -> Option<RECT> {
     let left = frame.left.max(menu.left) - frame.left;
     let top = frame.top.max(menu.top) - frame.top;
     let right = frame.right.min(menu.right) - frame.left;
     let bottom = frame.bottom.min(menu.bottom) - frame.top;
     (left < right && top < bottom).then_some(RECT { left, top, right, bottom })
-}
-
-#[test]
-fn menu_only_cuts_the_overlapping_part_of_each_panel() {
-    let menu = RECT { left: 140, top: 90, right: 350, bottom: 160 };
-    let panel = RECT { left: 300, top: 60, right: 800, bottom: 900 };
-    assert_eq!(menu_cutout(panel, menu), Some(RECT { left: 0, top: 30, right: 50, bottom: 100 }));
-    assert_eq!(menu_cutout(RECT { left: 350, ..panel }, menu), None);
-    let submenu = RECT { left: 350, top: 125, right: 820, bottom: 950 };
-    assert_eq!(menu_cutout(panel, submenu), Some(RECT { left: 50, top: 65, right: 500, bottom: 840 }));
-    assert_eq!(menu_cutout(RECT { bottom: 125, ..panel }, submenu), None);
 }
 
 fn set_region(hwnd: HWND, rects: &[RECT], holes: &[RECT]) -> bool {
@@ -821,7 +763,10 @@ fn set_region(hwnd: HWND, rects: &[RECT], holes: &[RECT]) -> bool {
 
 /// `bounds` in GPUI's logical pixels as the physical pixels Win32 places child windows in.
 fn physical(window: &Window, bounds: Bounds<Pixels>) -> RECT {
-    let scale = window.scale_factor();
+    physical_at_scale(window.scale_factor(), bounds)
+}
+
+fn physical_at_scale(scale: f32, bounds: Bounds<Pixels>) -> RECT {
     let value = |pixels: Pixels| (f32::from(pixels) * scale).round() as i32;
     let (left, top) = (value(bounds.origin.x), value(bounds.origin.y));
     RECT { left, top, right: left + value(bounds.size.width).max(1), bottom: top + value(bounds.size.height).max(1) }
@@ -850,4 +795,225 @@ fn gpui_hwnd(window: &Window) -> HWND {
     let handle = HasWindowHandle::window_handle(window).expect("an open window has a handle");
     let RawWindowHandle::Win32(handle) = handle.as_raw() else { unreachable!("GPUI on Windows has Win32 handles") };
     HWND(handle.hwnd.get() as *mut std::ffi::c_void)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, px, size};
+    use windows::Win32::Graphics::Gdi::{COMPLEXREGION, GetWindowRgn, HRGN, PtInRegion};
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::WS_POPUP;
+
+    // GPUI's TestWindow has no HWND. Supply a hidden parent and use the real host child without a controller.
+    struct Fixture {
+        parent: HWND,
+        region: HRGN,
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // SAFETY: this thread owns the parent (which destroys its children) and the region used for queries.
+            unsafe {
+                let _ = DestroyWindow(self.parent);
+                let _ = DeleteObject(self.region.into());
+            }
+        }
+    }
+    fn fixture() -> Fixture {
+        // SAFETY: STATIC is a system class. The fixture owns both handles on this thread until after the host drops.
+        let fixture = unsafe {
+            let parent = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), PCWSTR::null(), WS_POPUP, 0, 0, 400, 300, None, None, None, None).expect("hidden parent");
+            Fixture { parent, region: CreateRectRgn(0, 0, 0, 0) }
+        };
+        assert!(!fixture.region.is_invalid());
+        fixture
+    }
+
+    #[test]
+    fn menu_clips_and_disables_only_the_child_hwnd_until_dismissed() {
+        let fixture = fixture();
+        let host = Host::new(fixture.parent);
+        host.move_to(RECT { left: 40, top: 20, right: 240, bottom: 220 });
+        // At 2x scale this covers (20, 40)..(80, 100) in the child's physical pixels.
+        let menu = Bounds::new(point(px(30.), px(30.)), size(px(30.), px(30.)));
+        // SAFETY: the live child and query region belong to this thread. GetWindowRgn copies into that region.
+        let region = || unsafe { GetWindowRgn(host.hwnd, fixture.region) };
+        // SAFETY: this host's child lives until the fixture destroys its parent on this thread.
+        let enabled = || unsafe { IsWindowEnabled(host.hwnd).as_bool() };
+        assert!(enabled());
+        assert_eq!(region(), RGN_ERROR, "the child starts without a custom region");
+
+        host.clip_menus_for_hwnd(fixture.parent, 2., &[menu]);
+        assert!(!enabled());
+        assert_eq!(region(), COMPLEXREGION);
+        // SAFETY: the fixture owns the parent and the queried region throughout these checks.
+        unsafe {
+            assert!(IsWindowEnabled(fixture.parent).as_bool());
+            assert!(PtInRegion(fixture.region, 19, 40).as_bool());
+            assert!(!PtInRegion(fixture.region, 20, 40).as_bool());
+            assert!(!PtInRegion(fixture.region, 79, 99).as_bool());
+            assert!(PtInRegion(fixture.region, 80, 100).as_bool());
+        }
+
+        host.clip_menus_for_hwnd(fixture.parent, 2., &[]);
+        assert!(enabled());
+        assert_eq!(region(), RGN_ERROR, "dismissal removes the custom region");
+    }
+
+    #[test]
+    fn a_menu_outside_the_host_window_cannot_block_input_or_cut_a_hole() {
+        let clip = MenuClip::default();
+        let frame = RECT { right: 100, bottom: 200, ..RECT::default() };
+        clip.update(false, frame, [frame].into_iter(), |_| panic!("unexpected input change"), |_| panic!("unexpected region change"));
+    }
+
+    #[test]
+    fn a_sibling_focused_before_the_request_does_not_cancel_it() {
+        let clip = MenuClip::default();
+        let sibling = HWND(std::ptr::without_provenance_mut(1));
+        let parent = HWND(std::ptr::without_provenance_mut(2));
+        let other = HWND(std::ptr::without_provenance_mut(3));
+        clip.pending_focus.set(Some(sibling));
+        assert!(clip.focus_unchanged(sibling, parent));
+        assert!(clip.focus_unchanged(parent, parent));
+        assert!(!clip.focus_unchanged(other, parent));
+    }
+
+    #[test]
+    fn a_delayed_sibling_focus_report_cannot_cancel_a_newer_request() {
+        let fixture = fixture();
+        let target = Rc::new(Host::new(fixture.parent));
+        let b = Host::new(fixture.parent);
+        let a = &target.menu_clip;
+        for new_click in [false, true] {
+            let frame = RECT { right: 100, bottom: 200, ..RECT::default() };
+            a.update(true, frame, [frame].into_iter(), |_| {}, |_| true);
+            b.cancel_pending_focus_for(&target);
+            for _ in 0..2 {
+                a.update(false, frame, std::iter::empty(), |_| {}, |_| false);
+            }
+            let sibling = b.hwnd;
+            a.pending_focus.set(a.blocked.get().then_some(sibling));
+            assert!(!b.handoff.accepts_report(true, None), "an earlier poll cannot cancel the request");
+            if new_click {
+                b.got_focus();
+                // Recovery can run before the next did-focus message.
+                assert!(a.pending_focus.get().is_none());
+            }
+            a.update(false, frame, std::iter::empty(), |_| {}, |_| true);
+            assert_eq!(a.take_pending_focus(a.focus_unchanged(sibling, HWND::default())), !new_click);
+        }
+    }
+
+    #[gpui::test]
+    fn a_native_click_keeps_the_keyboard_until_the_focus_poll(cx: &mut gpui::TestAppContext) {
+        let (editor, other) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
+        let handoff = FocusHandoff::default();
+        assert!(handoff.release_on_render(Some(&editor), false));
+        assert!(!handoff.release_on_render(Some(&editor), false));
+        assert!(!handoff.release_on_render(Some(&editor), false));
+        assert!(!handoff.accepts_report(true, Some(&other)), "the user focused a different GPUI element");
+        assert!(handoff.accepts_report(true, Some(&editor)));
+        assert!(!handoff.accepts_report(false, None));
+        assert!(handoff.release_on_render(Some(&other), false), "a new GPUI target wins");
+        assert!(handoff.release_on_render(Some(&other), true), "a menu keeps the keyboard");
+    }
+
+    #[test]
+    fn a_content_refresh_drops_the_menu_return_but_keeps_an_explicit_panel_focus() {
+        let clip = MenuClip::default();
+        clip.blocked.set(true);
+        // The menu's return: the refreshed document must not receive it after recovery.
+        clip.pending_focus.set(Some(HWND::default()));
+        clip.menu_return.set(true);
+        clip.document_replaced();
+        clip.blocked.set(false);
+        clip.restore_focus(true, || panic!("the old document's menu return reached the replacement"));
+
+        // An explicit request to focus the panel survives.
+        clip.blocked.set(true);
+        clip.pending_focus.set(Some(HWND::default()));
+        clip.document_replaced();
+        clip.blocked.set(false);
+        let restored = Cell::new(false);
+        clip.restore_focus(true, || restored.set(true));
+        assert!(restored.get(), "the explicit panel focus is restored after recovery");
+    }
+
+    #[test]
+    fn a_recovered_host_returns_focus_once_unless_focus_moved() {
+        for eligible in [true, false] {
+            let clip = MenuClip::default();
+            let frame = RECT { right: 100, bottom: 200, ..RECT::default() };
+            clip.update(true, frame, [frame].into_iter(), |_| {}, |_| true);
+            for _ in 0..2 {
+                clip.update(false, frame, std::iter::empty(), |_| {}, |_| false);
+            }
+            clip.pending_focus.set(clip.blocked.get().then_some(HWND::default()));
+            assert!(!clip.take_pending_focus(eligible));
+            clip.update(false, frame, std::iter::empty(), |enabled| assert!(enabled), |_| true);
+            assert!(!MenuClip::default().take_pending_focus(true));
+            assert_eq!(clip.take_pending_focus(true), eligible);
+            assert!(!clip.take_pending_focus(true));
+        }
+    }
+
+    #[test]
+    fn failed_menu_region_changes_hide_the_panel_until_recovery() {
+        let clip = MenuClip::default();
+        let frame = RECT { right: 100, bottom: 200, ..RECT::default() };
+        let hole = RECT { right: 50, ..frame };
+        let unchanged = |_| panic!("unexpected change to input");
+        clip.update(true, frame, [hole].into_iter(), |enabled| assert!(!enabled), |_| false);
+        assert!(clip.hidden.get());
+        clip.update(true, frame, [hole].into_iter(), unchanged, |holes| holes == [hole]);
+        assert!(!clip.hidden.get());
+        assert!(clip.region.borrow().is_some());
+        clip.update(true, frame, [hole, frame].into_iter(), unchanged, |_| false);
+        assert!(clip.hidden.get());
+        clip.update(true, frame, [hole].into_iter(), unchanged, |_| panic!("already installed"));
+        assert!(!clip.hidden.get());
+        clip.update(true, frame, [hole, frame].into_iter(), unchanged, |_| false);
+        assert!(clip.retry_next_frame());
+        for _ in 0..4 {
+            clip.update(true, frame, [hole, frame].into_iter(), unchanged, |_| false);
+        }
+        assert!(!clip.retry_next_frame());
+        assert!(clip.schedule_retry());
+        assert!(!clip.schedule_retry());
+        assert!(clip.take_retry());
+        clip.update(false, frame, std::iter::empty(), unchanged, |_| false);
+        assert!(clip.hidden.get() && clip.blocked.get() && clip.retry_next_frame());
+        assert!(clip.region.borrow().is_some());
+        for _ in 0..4 {
+            clip.update(false, frame, std::iter::empty(), unchanged, |_| false);
+        }
+        assert!(!clip.retry_next_frame());
+        assert!(clip.schedule_retry());
+        assert!(!clip.schedule_retry());
+        for _ in 0..3 {
+            assert!(clip.take_retry());
+            assert!(!clip.take_retry());
+            clip.update(false, frame, std::iter::empty(), unchanged, |_| false);
+            assert!(clip.schedule_retry());
+            assert!(!clip.schedule_retry());
+        }
+        clip.update(false, frame, std::iter::empty(), |enabled| assert!(enabled), |holes| holes.is_empty());
+        assert!(!clip.take_retry());
+        assert!(!clip.schedule_retry());
+        assert!(!clip.delayed_retry.get());
+        assert!(!clip.hidden.get() && !clip.blocked.get() && !clip.retry_next_frame());
+        assert!(clip.region.borrow().is_none());
+    }
+
+    #[test]
+    fn menu_only_cuts_the_overlapping_part_of_each_panel() {
+        let menu = RECT { left: 140, top: 90, right: 350, bottom: 160 };
+        let panel = RECT { left: 300, top: 60, right: 800, bottom: 900 };
+        assert_eq!(menu_cutout(panel, menu), Some(RECT { left: 0, top: 30, right: 50, bottom: 100 }));
+        assert_eq!(menu_cutout(RECT { left: 350, ..panel }, menu), None);
+        let submenu = RECT { left: 350, top: 125, right: 820, bottom: 950 };
+        assert_eq!(menu_cutout(panel, submenu), Some(RECT { left: 50, top: 65, right: 500, bottom: 840 }));
+        assert_eq!(menu_cutout(RECT { bottom: 125, ..panel }, submenu), None);
+    }
 }

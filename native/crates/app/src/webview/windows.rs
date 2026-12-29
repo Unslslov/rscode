@@ -163,7 +163,17 @@ impl Host {
     pub(crate) fn cancel_pending_focus_for(&self, target: &View) {
         if self.parent_window().is_some_and(|parent| Some(parent) == target.parent_window()) {
             self.menu_clip.cancel_focus();
-            self.handoff.superseded.set(self.hwnd != target.hwnd);
+            self.handoff.superseded_by.replace((self.hwnd != target.hwnd).then(|| Rc::downgrade(target)));
+        }
+    }
+
+    // A sibling can lose and regain the same HWND before the next page poll. Cancel
+    // its superseding request on the native transition, before a retry paint can steal focus.
+    fn got_focus(&self) {
+        if let Some(target) = self.handoff.superseded_by.take().and_then(|host| host.upgrade())
+            && !target.closed.get() && self.parent_window().is_some_and(|parent| Some(parent) == target.parent_window())
+        {
+            target.menu_clip.cancel_focus();
         }
     }
 
@@ -401,7 +411,7 @@ fn attach(host: &Rc<Host>, environment: &ICoreWebView2Environment, controller: I
         controller.add_GotFocus(
             &FocusChangedEventHandler::create(Box::new(move |_, _| {
                 if let Some(host) = focus_host.upgrade() {
-                    host.handoff.got_focus();
+                    host.got_focus();
                 }
                 Ok(())
             })),
@@ -604,16 +614,12 @@ impl ClipView {
 #[derive(Default)]
 pub(crate) struct FocusHandoff {
     gpui: RefCell<Option<gpui::WeakFocusHandle>>,
-    superseded: Cell<bool>,
+    superseded_by: RefCell<Option<std::rc::Weak<Host>>>,
 }
 
 impl FocusHandoff {
-    fn got_focus(&self) {
-        self.superseded.set(false);
-    }
-
     pub(crate) fn accepts_report(&self, has_keyboard: bool, focus: Option<&gpui::FocusHandle>) -> bool {
-        if !has_keyboard || self.superseded.get() || focus.is_some_and(|focus| self.gpui.borrow().as_ref().is_none_or(|handle| handle != focus)) {
+        if !has_keyboard || self.superseded_by.borrow().is_some() || focus.is_some_and(|focus| self.gpui.borrow().as_ref().is_none_or(|handle| handle != focus)) {
             return false;
         }
         self.gpui.take();
@@ -799,30 +805,33 @@ mod tests {
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows::Win32::UI::WindowsAndMessaging::WS_POPUP;
 
-    #[test]
-    fn menu_clips_and_disables_only_the_child_hwnd_until_dismissed() {
-        // GPUI's TestWindow has no HWND. Supply a hidden parent and use the real host child without a controller.
-        struct Fixture {
-            parent: HWND,
-            region: HRGN,
-        }
-
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                // SAFETY: this thread owns the parent (which destroys its children) and the region used for queries.
-                unsafe {
-                    let _ = DestroyWindow(self.parent);
-                    let _ = DeleteObject(self.region.into());
-                }
+    // GPUI's TestWindow has no HWND. Supply a hidden parent and use the real host child without a controller.
+    struct Fixture {
+        parent: HWND,
+        region: HRGN,
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // SAFETY: this thread owns the parent (which destroys its children) and the region used for queries.
+            unsafe {
+                let _ = DestroyWindow(self.parent);
+                let _ = DeleteObject(self.region.into());
             }
         }
-
+    }
+    fn fixture() -> Fixture {
         // SAFETY: STATIC is a system class. The fixture owns both handles on this thread until after the host drops.
         let fixture = unsafe {
             let parent = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), PCWSTR::null(), WS_POPUP, 0, 0, 400, 300, None, None, None, None).expect("hidden parent");
             Fixture { parent, region: CreateRectRgn(0, 0, 0, 0) }
         };
         assert!(!fixture.region.is_invalid());
+        fixture
+    }
+
+    #[test]
+    fn menu_clips_and_disables_only_the_child_hwnd_until_dismissed() {
+        let fixture = fixture();
         let host = Host::new(fixture.parent);
         host.move_to(RECT { left: 40, top: 20, right: 240, bottom: 220 });
         // At 2x scale this covers (20, 40)..(80, 100) in the child's physical pixels.
@@ -872,22 +881,24 @@ mod tests {
 
     #[test]
     fn a_delayed_sibling_focus_report_cannot_cancel_a_newer_request() {
+        let fixture = fixture();
+        let target = Rc::new(Host::new(fixture.parent));
+        let b = Host::new(fixture.parent);
+        let a = &target.menu_clip;
         for new_click in [false, true] {
-            let a = MenuClip::default();
-            let b = FocusHandoff::default();
             let frame = RECT { right: 100, bottom: 200, ..RECT::default() };
             a.update(true, frame, [frame].into_iter(), |_| {}, |_| true);
-            b.superseded.set(true);
+            b.cancel_pending_focus_for(&target);
             for _ in 0..2 {
                 a.update(false, frame, std::iter::empty(), |_| {}, |_| false);
             }
-            let sibling = HWND(std::ptr::without_provenance_mut(1));
+            let sibling = b.hwnd;
             a.pending_focus.set(a.blocked.get().then_some(sibling));
+            assert!(!b.handoff.accepts_report(true, None), "an earlier poll cannot cancel the request");
             if new_click {
                 b.got_focus();
-            }
-            if b.accepts_report(true, None) {
-                a.cancel_focus();
+                // Recovery can run before the next did-focus message.
+                assert!(a.pending_focus.get().is_none());
             }
             a.update(false, frame, std::iter::empty(), |_| {}, |_| true);
             assert_eq!(a.take_pending_focus(a.focus_unchanged(sibling, HWND::default())), !new_click);
@@ -899,7 +910,6 @@ mod tests {
         let (editor, other) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
         let handoff = FocusHandoff::default();
         assert!(handoff.release_on_render(Some(&editor), false));
-        handoff.got_focus();
         assert!(!handoff.release_on_render(Some(&editor), false));
         assert!(!handoff.release_on_render(Some(&editor), false));
         assert!(!handoff.accepts_report(true, Some(&other)), "the user focused a different GPUI element");

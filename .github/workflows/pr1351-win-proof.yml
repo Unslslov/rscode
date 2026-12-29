@@ -17,7 +17,7 @@ jobs:
       CARGO_TARGET_DIR: 'D:\t'
       ZIG_GLOBAL_CACHE_DIR: 'D:\z'
       BASE: 'd1ac34453257ca19e6d6c6ac5ca5ba4bd8fef309'
-      HEAD_REV: 'cacfeb0b3fa1804a4c1f9166d4161b5bbd0d5567'
+      HEAD_REV: '${{ github.sha }}'
     steps:
       - shell: bash
         run: git config --global core.autocrlf false && git config --global core.eol lf && git config --global core.longpaths true
@@ -103,6 +103,6 @@ jobs:
           set -euo pipefail
           mkdir upstream
           curl -fsSL --retry 4 https://codeload.github.com/microsoft/vscode/tar.gz/refs/tags/1.151.0 | tar xz --strip-components=1 -C upstream
-          bun test port/tools/build/webview-paste.test.ts
+          bun test port/tools/build/webview-paste.test.ts port/tools/build/webview-menu.test.ts
           bun port/tools/ci/docs-check.ts
           bun port/tools/ledger/ledger-check.ts

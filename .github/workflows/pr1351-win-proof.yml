@@ -26,7 +26,7 @@ jobs:
           fetch-depth: 32
           ref: d4b84f8d7f172d593319614257a051def4eedc64
           persist-credentials: false
-      - name: Verify the two revisions
+      - name: Verify base and PR revision d4b84f8
         shell: bash
         run: |
           git cat-file -e "$BASE^{commit}"

@@ -17,7 +17,7 @@ jobs:
       CARGO_TARGET_DIR: 'D:\t'
       ZIG_GLOBAL_CACHE_DIR: 'D:\z'
       BASE: 'd1ac34453257ca19e6d6c6ac5ca5ba4bd8fef309'
-      HEAD_REV: 'b6faee3600943afa82b9dab97a90b0dac4aaf845'
+      HEAD_REV: 'cacfeb0b3fa1804a4c1f9166d4161b5bbd0d5567'
     steps:
       - shell: bash
         run: git config --global core.autocrlf false && git config --global core.eol lf && git config --global core.longpaths true
@@ -66,66 +66,43 @@ jobs:
           rustup target add wasm32-wasip2
           cargo install cargo-gc --version 0.2.0 --locked
           if ($LASTEXITCODE) { Write-Warning "Using cargo directly without artifact cleanup"; exit 0 }
-      - name: Compile matched instrumented release tests
+      - name: Windows regression tests with real child HWND
+        shell: bash
+        working-directory: native
+        run: |
+          set -euo pipefail
+          cargo gc test --release --locked -p app --bin rscode -- webview::windows:: webview::tests:: workbench::context_menu::tests:: workbench::webview_panels::tests:: --test-threads=1
+      - name: Windows release build
+        shell: bash
+        working-directory: native
+        run: cargo gc build --release --locked -p app --bin rscode
+      - name: Paired release scroll timings
         shell: bash
         run: |
           set -euo pipefail
-          for rev in "$BASE" "$HEAD_REV"; do
+          status=0
+          for rev in "$HEAD_REV" "$BASE"; do
             git switch --detach "$rev"
-            python - <<'PY'
-          from pathlib import Path
-          w = Path("native/crates/app/src/workbench.rs")
-          f = w.with_suffix("") / "scroll_frame_time.rs"
-          def patch(path, before, after):
-              s = path.read_text(encoding="utf-8")
-              assert s.count(before)==1, before
-              path.write_bytes(s.replace(before,after).encode())
-          patch(w,'        self.update_webview_panels(window, cx);','''        #[cfg(test)]
-                  let skip = scroll_frame_time::SKIP.with(|v| v.get()) && self.webview_panels.panels.is_empty() && self.context_menu.is_none();
-                  #[cfg(not(test))]
-                  let skip = false;
-                  if !skip { self.update_webview_panels(window, cx); }''')
-          patch(f,'        self.frame(None);','''        self.frame(None);
-                  SKIP.with(|v|v.set(std::env::var("SKIP_EMPTY").unwrap()=="1"));
-                  TRACE.with(|v| {let mut data=v.borrow_mut(); data.clear(); data.reserve(1000);});''')
-          patch(f,'                let start = Instant::now();','''                window.reset_layout_stats();
-                          let start = Instant::now();''')
-          patch(f,'                window.draw(cx).clear(cx);\n                start.elapsed().as_secs_f64() * 1000.','''                let dispatch=start.elapsed();
-                          let arena=window.draw(cx);
-                          let drawn=start.elapsed();
-                          arena.clear(cx);
-                          let total=start.elapsed();
-                          let x=window.layout_stats();
-                          TRACE.with(|v|v.borrow_mut().push([total,dispatch,drawn-dispatch,total-drawn,x.build_time,x.prepaint_time,x.paint_time,x.compute_layout_time,x.shape_time].map(|d|d.as_nanos() as u64)));
-                          total.as_secs_f64()*1000.''')
-          patch(f,'        let moved = self.window.update','''        TRACE.with(|v| {
-                      let mut data=v.borrow_mut();
-                      data.sort_unstable();
-                      for (tag,range) in [("middle",270..330),("tail",594..600)] {
-                          let mean:Vec<u64>=(0..9).map(|i|data[range.clone()].iter().map(|x|x[i]).sum::<u64>()/range.len() as u64).collect();
-                          eprintln!("PHASE {surface} {tag} {mean:?}");
-                      }
-                  });
-                  let moved = self.window.update''')
-          with f.open('a',encoding='utf-8') as out:
-              print(' thread_local! {pub(super) static SKIP: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; static TRACE: std::cell::RefCell<Vec<[u64;9]>> = const { std::cell::RefCell::new(Vec::new()) };}',file=out)
-          PY
+            git rev-parse HEAD
             cd native
-            cargo test --release --locked -p app --bin rscode --no-run --message-format=json > /d/build.json
-            python -c "import json,shutil; a=[json.loads(line) for line in open('D:/build.json',encoding='utf8')]; exe=next(x['executable'] for x in a if x.get('executable') and x['target']['name']=='rscode' and x['profile']['test']); print(exe); shutil.copyfile(exe,'D:/$rev.exe')"
+            cargo gc test --release -p app -- --ignored scroll_frame_time --nocapture --test-threads=1 || status=1
             cd ..
-            git restore -- native/crates/app/src/workbench.rs native/crates/app/src/workbench/scroll_frame_time.rs
           done
-      - name: Frame phase breakdown and empty-panel ablation
-        shell: bash
-        run: |
-          set -eu
-          cd native/crates/app
-          fail=0
-          for pair in "$BASE:0" "$HEAD_REV:0" "$HEAD_REV:1" "$BASE:1" "$BASE:1" "$HEAD_REV:1" "$HEAD_REV:0" "$BASE:0"; do
-            rev="${pair%:*}"
-            export SKIP_EMPTY="${pair#*:}"
-            echo "TRIAL $rev $SKIP_EMPTY"
-            "/d/$rev.exe" --ignored ::editor_scroll_frame_time ::editor_beside_expanded_explorer_scroll_frame_time ::decorated_editor_scroll_frame_time ::notebook_scroll_frame_time ::problems_scroll_frame_time ::editor_among_notebook_tabs_scroll_frame_time --nocapture --test-threads=1 || fail=1
-          done
-          exit "$fail"
+          exit "$status"
+  host-page:
+    if: github.repository == 'Unslslov/rscode'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+      - run: |
+          set -euo pipefail
+          mkdir upstream
+          curl -fsSL --retry 4 https://codeload.github.com/microsoft/vscode/tar.gz/refs/tags/1.151.0 | tar xz --strip-components=1 -C upstream
+          bun test port/tools/build/webview-paste.test.ts
+          bun port/tools/ci/docs-check.ts
+          bun port/tools/ledger/ledger-check.ts

@@ -1,11 +1,11 @@
 diff --git a/src/vs/workbench/contrib/webview/browser/pre/index.html b/src/vs/workbench/contrib/webview/browser/pre/index.html
-index 19d015f..45b7a54 100644
+index 19d015f..6a51620 100644
 --- a/src/vs/workbench/contrib/webview/browser/pre/index.html
 +++ b/src/vs/workbench/contrib/webview/browser/pre/index.html
 @@ -7,3 +7,3 @@
  	<meta http-equiv="Content-Security-Policy"
 -		content="default-src 'none'; script-src 'sha256-zF/4Petz5KOqNoKwzhNOcYCVksE1kUEQm7q3y14NaE0=' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
-+		content="default-src 'none'; script-src 'sha256-uIzUYNV4JNSdMwHv9snaBOEsRFdwNQHOttolNtA3MaU=' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
++		content="default-src 'none'; script-src 'sha256-MsJT2pxtGvmiEXoIzCrP/RWjKsRFSYRdTdcd+7ffgpA=' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
 
 @@ -618,2 +618,7 @@
  			} else if (isCopyPasteOrCut(e)) {
@@ -15,3 +15,7 @@ index 19d015f..45b7a54 100644
 +					return;
 +				}
  				if (onElectron) {
+@@ -1303 +1308,2 @@
+-						hostMessaging.postMessage('did-context-menu', {
++						hostMessaging.postMessage('did-context-menu', {
++							documentGeneration: data.documentGeneration,

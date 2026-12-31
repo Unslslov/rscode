@@ -192,6 +192,8 @@ use languages::Languages;
 use theme::load_theme;
 use workbench::Workbench;
 
+mod wsl_project;
+
 fn main() -> anyhow::Result<()> {
     perf::mark("code/didStartMain");
     let args: Vec<String> = std::env::args().collect();
@@ -668,7 +670,7 @@ struct PreparedWindow {
     cli_profile: CliProfile,
     native_title_bar: Option<bool>,
     args: Vec<String>,
-    runtime: Runtime,
+    host_process: HostProcess,
     user_data: PathBuf,
     app_root: PathBuf,
     builtins: Vec<ScannedExtension>,
@@ -700,11 +702,20 @@ fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(Prepa
     let app = cx.global::<AppState>();
     let (args, runtime, user_data, app_root, builtins, shared_storage) = (app.args.clone(), app.runtime, app.user_data.clone(), app.app_root.clone(), app.builtins.clone(), app.shared_storage.clone());
     let flag_value = |flag: &str| args.iter().position(|arg| arg == flag).and_then(|i| args.get(i + 1)).cloned();
-    let user_extensions_folder = app.user_extensions_folder.clone();
-    let (profile, default_profile, profiles_home) = cx.update_global(|service: &mut user_data_profile::UserDataProfilesService, _| {
+    let prepared = workspace.as_ref().and_then(wsl_project::for_workspace);
+    let resolve = |service: &mut user_data_profile::UserDataProfilesService| {
         let profile = service.resolve(workspace.as_ref(), cli_profile.name.as_deref(), cli_profile.temp, development.is_some());
         (profile, service.profiles.default_profile().clone(), service.profiles.profiles_home.clone())
-    });
+    };
+    let (user_data, user_extensions_folder, host_process, profiles, shared_storage) = if let Some(project) = prepared {
+        let mut service = user_data_profile::UserDataProfilesService::load(&project.data, &project.extensions);
+        let storage = Arc::new(Mutex::new(open_shared_storage(Some(project.shared))?));
+        (project.data, project.extensions, HostProcess::Wsl(project.bridge, project.config), resolve(&mut service), storage)
+    } else {
+        let folder = app.user_extensions_folder.clone();
+        (user_data, folder, HostProcess::Runtime(runtime), cx.update_global(|service: &mut user_data_profile::UserDataProfilesService, _| resolve(service)), shared_storage)
+    };
+    let (profile, default_profile, profiles_home) = profiles;
     let user_extensions = UserExtensions { global_storage: Some(user_data.join("User/globalStorage")), extensions_file: profile.current.extensions_resource.clone(), profiles_home: Some(profiles_home), ..UserExtensions::new(user_extensions_folder, &VERSION) };
     let mut extensions = builtins.clone();
     add_user_extensions(&mut extensions, user_extensions.scan()?);
@@ -837,7 +848,7 @@ fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(Prepa
         cli_profile,
         native_title_bar,
         args,
-        runtime,
+        host_process,
         user_data,
         app_root,
         builtins,
@@ -915,7 +926,7 @@ fn build_workbench(prepared: PreparedWindow, window: &mut Window, cx: &mut gpui:
         cli_profile,
         native_title_bar,
         args,
-        runtime,
+        host_process,
         user_data,
         app_root,
         builtins,
@@ -1044,7 +1055,7 @@ fn build_workbench(prepared: PreparedWindow, window: &mut Window, cx: &mut gpui:
     if let Some(url) = &open_url {
         workbench.open_protocol_url(url, window, cx);
     }
-    let launch = HostLaunch { process: HostProcess::Runtime(runtime), user_data: user_data.clone() };
+    let launch = HostLaunch { process: host_process, user_data: user_data.clone() };
     workbench.host_launch = Some(launch.clone());
     let activated = workbench.spawn_extension_host(host_start, launch, development, window, cx);
     if let Some(path) = screenshot {

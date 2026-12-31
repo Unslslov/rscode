@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use config::workspace::UNTITLED_WORKSPACE_NAME;
-use gpui::{Context, PromptLevel, Task, Window};
+use gpui::{AppContext, Context, PromptLevel, Task, Window};
 use serde_json::Value;
 
 use super::Workbench;
@@ -105,6 +105,28 @@ impl Workbench {
         self.commands.register("workbench.action.files.openFile", |workbench, _, window, cx| workbench.pick_and_open(Pick::File, false, window, cx));
         self.commands.register("workbench.action.files.openFolder", |workbench, _, window, cx| workbench.pick_and_open(Pick::Folder, false, window, cx));
         self.commands.register("workbench.action.openWorkspace", |workbench, _, window, cx| workbench.pick_and_open(Pick::Workspace, false, window, cx));
+        // Prepare the Linux host before any shutdown prompt. Use the same lifecycle as Open Folder.
+        self.commands.register("rscode.wsl.openProject", |_, args, window, cx| {
+            let Some(distro) = args.first().and_then(Value::as_str).map(str::to_owned) else { return Outcome::error("Missing WSL distribution") };
+            let Some(folder) = args.get(1).and_then(Value::as_str).map(str::to_owned) else { return Outcome::error("Missing WSL folder") };
+            let (send, receive) = futures::channel::oneshot::channel();
+            cx.spawn_in(window, async move |workbench, cx| {
+                let result = cx.background_spawn(async move { crate::wsl_project::prepare(&distro, &folder) }).await;
+                match result {
+                    Ok(path) => {
+                        let _ = workbench.update_in(cx, |workbench, window, cx| {
+                            let config = OpenConfig { force_reuse_window: true, api: true, ..OpenConfig::default() };
+                            workbench.open_window_with(vec![Openable::Workspace(path)], None, config, window, cx);
+                        });
+                        let _ = send.send(Ok(Value::Null));
+                    }
+                    Err(error) => {
+                        let _ = send.send(Err(crate::commands::error_value(&format!("{error:#}"))));
+                    }
+                }
+            }).detach();
+            Outcome::Pending(receive)
+        });
         // workspaceCommands.ts `vscode.openFolder`: `_files.windowOpen` of the uri and `filesToOpen`, without a uri
         // `_files.pickFolderAndOpen`; a boolean argument is `forceNewWindow`.
         self.commands.register("vscode.openFolder", |workbench, args, window, cx| {

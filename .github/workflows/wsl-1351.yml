@@ -1,0 +1,77 @@
+name: Windows WSL 1351
+on:
+  push:
+    branches: ['ci/windows-wsl-1351-dec31']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'Unslslov/rscode'
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: 'false'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_TARGET_DIR: 'D:\t'
+      ZIG_GLOBAL_CACHE_DIR: 'D:\z'
+    steps:
+      - shell: bash
+        run: git config --global core.autocrlf false && git config --global core.eol lf && git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 32
+          persist-credentials: false
+      - name: Pass POSIX paths to Git Bash tar on Windows
+        shell: pwsh
+        run: |
+          $path = '.github/actions/setup/test-packages.ts'
+          $src = [IO.File]::ReadAllText($path).Replace("join(root, 'node_modules', name);", "join(root, 'node_modules', name).replaceAll(String.fromCharCode(92), '/');")
+          [IO.File]::WriteAllText($path, $src)
+          $setup = '.github/actions/setup/action.yml'
+          $action = [IO.File]::ReadAllText($setup).Replace('git clone --branch 1.151.0 --depth 1 --filter=blob:none --sparse https://github.com/microsoft/vscode upstream','mkdir upstream && curl -fsSL --retry 4 https://codeload.github.com/microsoft/vscode/tar.gz/refs/tags/1.151.0 -o ../vscode.tar.gz && tar xzf ../vscode.tar.gz --strip-components=1 -C upstream').Replace('git -C upstream sparse-checkout set src/vs extensions','test -d upstream/src/vs')
+          [IO.File]::WriteAllText($setup, $action)
+      - uses: ./.github/actions/setup
+        with:
+          save-rust-cache: false
+          upstream-mode: tests
+          build-exthost: false
+      - name: Prefetch pinned Zig archives into the Windows cache (upstream issue 140)
+        shell: bash
+        run: |
+          ZIG_GLOBAL_CACHE_DIR=/d/z bash port/tools/build/fetch-ghostty-zig-packages
+          ls /d/z/p
+          cd native
+          cargo build --locked --release -p libghostty-vt-sys
+      - name: Prepare Windows test paths
+        shell: pwsh
+        run: |
+          git restore -- .github/actions/setup
+          git diff --exit-code
+          if ($LASTEXITCODE) { exit 1 }
+          $tmp = $env:RUNNER_TEMP.Substring(0, 1).ToLower() + $env:RUNNER_TEMP.Substring(1) + '\tests'
+          New-Item -ItemType Directory -Force $tmp | Out-Null
+          "TMP=$tmp" >> $env:GITHUB_ENV
+          "TEMP=$tmp" >> $env:GITHUB_ENV
+          rustup target add wasm32-wasip2
+      - name: Build WSL binary
+        working-directory: native
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p app --bin rscode
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item D:\t\release\rscode.exe .
+          (Get-FileHash rscode.exe -Algorithm SHA256).Hash | Tee-Object -FilePath sha256.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rscode-wsl-1351
+          retention-days: 2
+          path: |
+            native/rscode.exe
+            native/sha256.txt
+      - name: Windows regression tests
+        shell: bash
+        working-directory: native
+        run: |
+          cargo test --release --locked -p app --bin rscode -- wsl_project:: workbench::webview_views::tests:: webview::windows:: webview::tests:: workbench::context_menu::tests:: workbench::webview_panels::tests:: workbench::media_preview::tests:: --test-threads=1

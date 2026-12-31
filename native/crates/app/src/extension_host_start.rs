@@ -49,6 +49,7 @@ pub(crate) struct HostLaunch {
 pub(crate) enum HostProcess {
     /// A Bun process (Node with `--node`) that runs the host bundle.
     Runtime(Runtime),
+    Wsl(PathBuf, String),
     /// `ExtensionHost::silent`: the test gets the init data and its end of the host's socket.
     #[cfg(test)]
     Silent(std::sync::mpsc::Sender<(Value, exthost::SilentPeer)>),
@@ -218,6 +219,10 @@ fn run_extension_host(
     init.fields["environment"]["isExtensionDevelopmentDebug"] = json!(host_debug.port.is_some());
     let waker = inbox.waker();
     let host = match launch.process {
+        HostProcess::Wsl(entry, config) => {
+            let extra_env = vec![("RSC_LINUX_CONFIG".to_owned(), config)];
+            ExtensionHost::start(HostOptions { runtime: Runtime::Node, entry: &entry, extra_env, extra_args: Vec::new(), inbox }, &init)?
+        }
         HostProcess::Runtime(runtime) => {
             let entry = exthost_entry(&app_root);
             let (runtime, extra_args) = match host_debug.port {

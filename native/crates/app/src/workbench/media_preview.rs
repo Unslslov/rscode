@@ -987,6 +987,7 @@ mod tests {
         let [original, modified] = workbench.read_with(cx, |workbench, _| diff_side_handles(workbench));
         let png = include_bytes!("../../../../../port/fixtures/webviews/image.png");
         let reply = |handle: &str| WebviewEvent {
+            page_source: None,
             id: handle.into(),
             channel: "onmessage".into(),
             data: json!({ "message": r#"{"type":"copy-image"}"#, "buffers": [base64::engine::general_purpose::STANDARD.encode(png)] }),
@@ -999,10 +1000,10 @@ mod tests {
             }
             assert_eq!(workbench.active_media_panel().unwrap().handle, modified);
             let data = json!({ "context": { "preventDefaultContextMenuItems": true } });
-            workbench.handle_webview_event(WebviewEvent { id: original.clone(), channel: "did-context-menu".into(), data, read: None }, window, cx);
+            workbench.handle_webview_event(WebviewEvent { page_source: None, id: original.clone(), channel: "did-context-menu".into(), data, read: None }, window, cx);
             assert!(workbench.context_menu.is_none(), "no Copy while loading or showing a load error");
             let data = json!({ "context": { "preventDefaultContextMenuItems": true, "webviewSection": "image" } });
-            workbench.handle_webview_event(WebviewEvent { id: original.clone(), channel: "did-context-menu".into(), data, read: None }, window, cx);
+            workbench.handle_webview_event(WebviewEvent { page_source: None, id: original.clone(), channel: "did-context-menu".into(), data, read: None }, window, cx);
             let menu = workbench.context_menu.as_ref().expect("the image preview has a context menu");
             let [MenuAction::Command { id, title, enabled: true, .. }] = menu.levels[0].actions.as_slice() else { panic!("expected only Copy") };
             assert_eq!((id.as_str(), title.as_str()), ("imagePreview.copyImage", "Copy"));
@@ -1033,7 +1034,7 @@ mod tests {
         cx.run_until_parked();
         workbench.update_in(cx, |workbench, window, cx| {
             let data = json!({ "message": r#"{"type":"copy-image"}"#, "buffers": [] });
-            workbench.handle_webview_event(crate::webview::WebviewEvent { id: modified, channel: "onmessage".into(), data, read: None }, window, cx);
+            workbench.handle_webview_event(crate::webview::WebviewEvent { page_source: None, id: modified, channel: "onmessage".into(), data, read: None }, window, cx);
         });
         cx.run_until_parked();
         assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some("keep"));

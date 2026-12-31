@@ -58,4 +58,5 @@ jobs:
           if-no-files-found: error
       - name: Windows WebView lifecycle and menu tests
         working-directory: native
-        run: cargo test --release --locked -p app --bin rscode -- workbench::webview_views::tests:: webview::windows:: webview::tests:: workbench::context_menu::tests:: workbench::webview_panels::tests:: --test-threads=1
+        run: |
+          cargo test --release --locked -p app --bin rscode -- workbench::webview_views::tests:: webview::windows:: webview::tests:: workbench::context_menu::tests:: workbench::webview_panels::tests:: --test-threads=1

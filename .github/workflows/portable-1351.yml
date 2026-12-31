@@ -1,0 +1,61 @@
+name: Windows portable 1351
+on:
+  push:
+    branches: [ci/windows-portable-1351-dec31]
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: windows-latest
+    timeout-minutes: 160
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: 'false'
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_TARGET_DIR: 'D:\t'
+      ZIG_GLOBAL_CACHE_DIR: 'D:\z'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.eol lf && git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: d7cf1a74893e50e4d3340b75256f9be0b8538055
+      - name: Fetch pinned VS Code source via archive
+        shell: pwsh
+        run: |
+          $path = '.github/actions/setup/action.yml'
+          $src = [IO.File]::ReadAllText($path).Replace('git clone --branch 1.151.0 --depth 1 https://github.com/microsoft/vscode upstream','mkdir upstream && curl -fsSL --retry 4 https://codeload.github.com/microsoft/vscode/tar.gz/refs/tags/1.151.0 -o ../vscode.tar.gz && tar xzf ../vscode.tar.gz --strip-components=1 -C upstream')
+          [IO.File]::WriteAllText($path,$src)
+      - uses: ./.github/actions/setup
+        with:
+          save-rust-cache: false
+      - name: Verify WebView host page
+        run: |
+          git restore -- .github/actions/setup
+          test -f upstream/src/vs/workbench/contrib/webview/browser/pre/index.html
+          bun test port/tools/build/webview-paste.test.ts port/tools/build/webview-menu.test.ts
+      - name: Build Windows release
+        run: |
+          ZIG_GLOBAL_CACHE_DIR=/d/z bash port/tools/build/fetch-ghostty-zig-packages
+          cd native
+          cargo build --locked --release -p libghostty-vt-sys
+          cargo build --locked --release -p app --bin rscode
+      - name: Package portable archive
+        run: |
+          bun port/tools/windows/package-windows
+          cd /d/t
+          sha256sum RSCode-*-win32-x64.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rscode-portable
+          path: D:/t/RSCode-*-win32-x64.zip
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+      - name: Windows WebView lifecycle and menu tests
+        working-directory: native
+        run: cargo test --release --locked -p app --bin rscode -- workbench::webview_views::tests:: webview::windows:: webview::tests:: workbench::context_menu::tests:: workbench::webview_panels::tests:: --test-threads=1

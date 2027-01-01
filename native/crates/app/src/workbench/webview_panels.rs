@@ -2878,8 +2878,12 @@ mod tests {
                     page.view().test_window.set(Some(auxiliary));
                     show_panel_menu(workbench, json!({ "portItem": true, "preventDefaultContextMenuItems": true }), window, cx);
                     workbench.update_webview_panels(window, cx);
-                    assert!(!workbench.webview_panel_mut("h1").unwrap().covered && keyboard.get());
+                    assert!(!workbench.webview_panel_mut("h1").unwrap().covered, "main-window modal = {modal}");
+                    assert!(workbench.context_menu.as_ref().unwrap().focus.is_focused(window));
+                    assert!(!keyboard.get(), "the context menu owns the keyboard while it is open");
                     workbench.run_context_menu_item(0, 0, false, window, cx);
+                    assert!(keyboard.get(), "dismissal must restore the auxiliary page, main-window modal = {modal}");
+                    assert!(window.focused(cx).is_none());
                     let call = host.try_iter().find(|call| call.method == "$executeContributedCommand").unwrap();
                     let key = call.args[0]["webviewMenu"].as_str().unwrap();
                     let args = [json!("editor.action.clipboardCopyAction"), json!([call.args[1]]), json!(true), json!(key)];

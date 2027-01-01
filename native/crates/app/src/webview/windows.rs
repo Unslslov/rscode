@@ -196,20 +196,23 @@ impl Host {
         has_keyboard && self.superseded_by.borrow().is_none() && self.got_focus.get().map_or(!gpui_focused, |native| native == generation)
     }
 
-    /// Clear the menu clip even when dismissal returns focus to GPUI.
-    pub(crate) fn clear_menu_after_dismissal(&self, window: &Window) {
-        if !self.belongs_to(window) {
+    /// Clear the original child's clip even if the panel moved. An empty clip
+    /// uses no coordinates from the dispatch window and never requests focus.
+    pub(crate) fn clear_menu_after_dismissal(&self) {
+        self.menu_clip.cancel_menu_return();
+        if !self.menu_clip.blocked.get() && self.menu_clip.region.borrow().is_none() {
             return;
         }
-        self.clip_menus(window, &[]);
+        let Some(parent) = self.parent_window() else { return };
+        self.clip_menus_for_hwnd(parent, 1., &[]);
         if self.menu_clip.blocked.get() {
-            self.clip_menus(window, &[]);
+            self.clip_menus_for_hwnd(parent, 1., &[]);
         }
     }
 
     /// A content refresh replaced the document in this host.
     pub(crate) fn document_replaced(&self) {
-        self.menu_clip.document_replaced();
+        self.menu_clip.cancel_menu_return();
     }
 
     pub(crate) fn restore_pending_focus(&self, window: &Window, cx: &gpui::App) {
@@ -697,8 +700,8 @@ impl MenuClip {
         self.menu_return.set(false);
     }
 
-    // A replacement loses the old menu return but keeps explicit panel focus requests.
-    fn document_replaced(&self) {
+    // A stale dismissal or a replacement loses only the menu's own focus return.
+    fn cancel_menu_return(&self) {
         if self.menu_return.get() {
             self.cancel_focus();
         }
@@ -886,7 +889,11 @@ mod tests {
             assert!(PtInRegion(fixture.region, 80, 100).as_bool());
         }
 
-        host.clip_menus_for_hwnd(fixture.parent, 2., &[]);
+        // Dismissal can arrive from a different GPUI window after a tab move.
+        host.menu_clip.pending_focus.set(Some((fixture.parent, 1)));
+        host.menu_clip.menu_return.set(true);
+        host.clear_menu_after_dismissal();
+        assert!(host.menu_clip.pending_focus.get().is_none());
         assert!(enabled());
         assert_eq!(region(), RGN_ERROR, "dismissal removes the custom region");
     }
@@ -955,19 +962,20 @@ mod tests {
 
     #[test]
     fn a_content_refresh_drops_the_menu_return_but_keeps_an_explicit_panel_focus() {
-        let clip = MenuClip::default();
+        let host = Host::default();
+        let clip = &host.menu_clip;
         clip.blocked.set(true);
         // The menu's return: the refreshed document must not receive it after recovery.
         clip.pending_focus.set(Some((HWND::default(), 1)));
         clip.menu_return.set(true);
-        clip.document_replaced();
+        host.document_replaced();
         clip.blocked.set(false);
         clip.restore_focus(true, || panic!("the old document's menu return reached the replacement"));
 
         // An explicit request to focus the panel survives.
         clip.blocked.set(true);
         clip.pending_focus.set(Some((HWND::default(), 1)));
-        clip.document_replaced();
+        host.document_replaced();
         clip.blocked.set(false);
         let restored = Cell::new(false);
         clip.restore_focus(true, || restored.set(true));

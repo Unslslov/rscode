@@ -1073,6 +1073,13 @@ impl Offscreen {
         Some(stride)
     }
 
+    /// GPUI takes the keyboard while the context menu is open. An edit may take it
+    /// back only if no other page in the same window has claimed it since.
+    pub(crate) fn can_resume_menu(&self, window: &Window) -> bool {
+        self.state.borrow().window == Some(window.window_handle()) && self.window.is_visible()
+            && keyboard_view(window).is_none_or(|view| std::ptr::eq(&*view, self))
+    }
+
     fn take_keyboard(&self) {
         if std::mem::replace(&mut self.state.borrow_mut().keyboard, true) {
             return;

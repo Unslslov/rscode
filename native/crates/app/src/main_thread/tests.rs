@@ -11,7 +11,7 @@ use exthost::{ExtensionHost, Inbox, SilentPeer, Waker, proxy_id};
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use serde_json::json;
 
-use super::{WorkbenchMainThread, WorkbenchOutbox};
+use super::{WorkbenchMainThread, WorkbenchOutbox, normalize_document_uri};
 use crate::host_sync::HostSync;
 
 fn main_thread(waker: Waker, requests: UnboundedSender<super::HostRequest>, outbox: Arc<Mutex<WorkbenchOutbox>>) -> WorkbenchMainThread {
@@ -237,6 +237,24 @@ fn workspace_folders_sent_by_the_workbench_become_the_sessions_search_folders() 
 /// after activation. Hold the window queue until both wire messages have arrived.
 #[test]
 fn command_activation_waits_for_the_forwarded_registration() {
+    ordered_command_reply(
+        "ExtHostExtensionService", "$activateByEvent", vec![json!("onCommand:example.typescript.answer"), json!(0)],
+        "$registerCommand", vec![Arg::Json(json!("example.typescript.answer"))],
+    );
+}
+
+/// A callback can start Copy and return without awaiting its result. Its menu key must
+/// still be live when the workbench processes the earlier Copy request.
+#[test]
+fn a_webview_menu_reply_waits_for_the_forwarded_copy() {
+    let context = json!({ "webview": "preview" });
+    ordered_command_reply(
+        "ExtHostCommands", "$executeContributedCommand", vec![json!({ "id": "port.item", "webviewMenu": "invocation" }), context.clone()],
+        "$executeCommand", vec![Arg::Json(json!("editor.action.clipboardCopyAction")), Arg::Json(json!([context])), Arg::Json(json!(true)), Arg::Json(json!("invocation"))],
+    );
+}
+
+fn ordered_command_reply(proxy: &'static str, method: &'static str, args: Vec<serde_json::Value>, forwarded: &str, forwarded_args: Vec<Arg>) {
     use super::HostEvent;
 
     let inbox = Inbox::default();
@@ -248,17 +266,18 @@ fn command_activation_waits_for_the_forwarded_registration() {
     session.forward(crate::main_thread_commands::path, move |request| drop(forward.unbounded_send(HostEvent::Request(request))), std::sync::mpsc::channel().1);
     let (sender, messages) = std::sync::mpsc::channel();
     session.main_thread = Some(Box::new(main_thread(waker, unbounded().0, WorkbenchOutbox::new(messages, events))));
-    let mut activation = HostSync::new(sender).call("ExtHostExtensionService", "$activateByEvent", vec![json!("onCommand:example.typescript.answer"), json!(0)]);
+    let expected_menu = args.first().and_then(|id| id["webviewMenu"].as_str()).map(str::to_owned);
+    let mut completion = HostSync::new(sender).call(proxy, method, args);
     session.flush_main_thread();
-    let registration = Message::Request {
+    let request = Message::Request {
         req: 2,
         rpc_id: proxy_id("MainThreadCommands"),
-        method: "$registerCommand".into(),
-        args: vec![Arg::Json(json!("example.typescript.answer"))],
+        method: forwarded.into(),
+        args: forwarded_args,
         cancellable: false,
     };
     let mut bytes = Vec::new();
-    for (id, message) in [(1, registration), (2, Message::ReplyOk { req: 1, value: Reply::Empty })] {
+    for (id, message) in [(1, request), (2, Message::ReplyOk { req: 1, value: Reply::Empty })] {
         encode_frame(&Frame { kind: FrameType::Regular, id, ack: 0, data: rpc::encode(&message) }, &mut bytes);
     }
     peer.write_all(&bytes).unwrap();
@@ -268,17 +287,18 @@ fn command_activation_waits_for_the_forwarded_registration() {
         assert!(Instant::now() < deadline);
         session.pump(Duration::from_millis(50)).unwrap();
         session.flush_main_thread();
-        assert_eq!(activation.try_recv().unwrap(), None, "completion overtook registration");
+        assert_eq!(completion.try_recv().unwrap(), None, "completion overtook {forwarded}");
         while let Ok(event) = queue.try_recv() {
             received.push(event);
         }
     }
     let mut received = received.into_iter();
-    let Some(HostEvent::Request(request)) = received.next() else { panic!("expected registration first") };
-    assert_eq!(request.method, "$registerCommand");
-    let Some(HostEvent::CommandActivated(reply, result)) = received.next() else { panic!("expected activation") };
+    let Some(HostEvent::Request(request)) = received.next() else { panic!("expected {forwarded} first") };
+    assert_eq!(request.method, forwarded);
+    let Some(HostEvent::CommandReply { reply, result, webview_menu }) = received.next() else { panic!("expected command reply") };
+    assert_eq!(webview_menu, expected_menu);
     reply.send(result).unwrap();
-    assert_eq!(activation.try_recv().unwrap(), Some(Ok(json!(null))));
+    assert_eq!(completion.try_recv().unwrap(), Some(Ok(json!(null))));
 }
 
 /// mainThreadDocuments.ts `$trySaveDocument` is async: while a save waits, the host's other requests are answered,
@@ -542,5 +562,23 @@ fn folder_changes_and_activations_pass_a_waiting_provider() {
         }
     }
     assert!(matches!(&received[0], HostEvent::Request(request) if request.method == "$registerCommand"));
-    assert!(matches!(received[1], HostEvent::CommandActivated(..)));
+    assert!(matches!(received[1], HostEvent::CommandReply { webview_menu: None, .. }));
+}
+
+/// uriIdentityService.ts `asCanonicalUri`: the Bookmarks extension opens `<folder>//<file>`, and `openTextDocument`
+/// rejects when the answer is not the URI the extension host knows the document by (rscode#2090).
+#[test]
+fn a_document_uri_is_normalized_before_it_opens() {
+    let normalized = |path: &str| {
+        let uri = json!({ "$mid": 1, "scheme": "file", "path": path, "external": format!("file://{path}"), "query": "q" });
+        normalize_document_uri(&uri).unwrap_or(uri)
+    };
+    for path in ["/ws//a b.txt", "/ws/./a b.txt", "/ws/x/../a b.txt", "//ws/a b.txt"] {
+        assert_eq!(normalized(path), json!({ "$mid": 1, "scheme": "file", "path": "/ws/a b.txt", "query": "q" }));
+    }
+    let provided = json!({ "$mid": 1, "scheme": "memfs", "path": "/x:" });
+    assert!(normalize_document_uri(&provided).is_none(), "a drive is a folder name for another scheme");
+    let alias = json!({ "$mid": 1, "scheme": "memfs", "authority": "server", "path": "/x:/../A", "query": "ref=Ab//Cd", "fragment": "L2", "fsPath": "/x:/../A", "external": "memfs://server/x%3A/../A" });
+    assert_eq!(normalize_document_uri(&alias), Some(json!({ "$mid": 1, "scheme": "memfs", "authority": "server", "path": "/A", "query": "ref=Ab//Cd", "fragment": "L2" })));
+    assert_eq!(normalized("/ws/a.txt")["external"], "file:///ws/a.txt", "a normal path keeps its URI as it is");
 }

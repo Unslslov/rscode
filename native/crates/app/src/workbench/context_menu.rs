@@ -185,7 +185,7 @@ impl Workbench {
         if actions.is_empty() {
             return;
         }
-        self.dismiss_replaced_webview_menu();
+        self.dismiss_replaced_webview_menu(window);
         let mut keybindings = HashMap::new();
         self.collect_menu_keybindings(&actions, keybinding_commands, context, &mut keybindings);
         let width = menu_width(&actions, &keybindings, false, window);
@@ -423,12 +423,12 @@ impl Workbench {
         self.extensions_viewlet.menu_store = None;
         self.appearance_editor.menu_terminal = None;
         if let Some(owner) = &menu.webview_panel {
-            self.webview_context_menu_hidden(owner);
+            self.webview_context_menu_hidden(owner, window);
         }
         // A macOS native element's GPUI handle survives a content refresh or a retained tab hiding.
         #[cfg(target_os = "macos")]
         if let Some(owner) = &menu.webview_to_return
-            && !matches!(self.webview_menu_target(owner), Some((_, true)))
+            && !matches!(self.webview_menu_target(owner, window), Some((_, true)))
         {
             menu.focus_to_return = None;
         }
@@ -554,7 +554,7 @@ impl Workbench {
         // A menu can outlive the iframe, its native host or the tab showing it. Reject the
         // action before recording it or dispatching a command that could fall back to the editor.
         if let Some(owner) = &menu.webview_panel
-            && !matches!(self.webview_menu_target(owner), Some((_, true)))
+            && !matches!(self.webview_menu_target(owner, window), Some((_, true)))
         {
             self.hide_context_menu(window, cx);
             return;
@@ -575,20 +575,17 @@ impl Workbench {
         if menu.add_tab_button.is_some() {
             self.remember_add_tab_entry(&id);
         }
-        // A menu's target reaches the command it runs, and no later one.
-        let menu_store = self.extensions_viewlet.menu_store.take();
+        let builtin_args = self.take_extension_menu_args(&id, &args);
         let menu_terminal = self.appearance_editor.menu_terminal.take();
         self.hide_context_menu(window, cx);
-        self.extensions_viewlet.menu_store = menu_store;
         self.appearance_editor.menu_terminal = menu_terminal;
         let outcome = match item_run {
             Some(run) => {
-                let _ = self.with_webview_menu_target(owner, |workbench| run(workbench, window, cx));
+                let _ = self.with_webview_menu_target(owner, window, |workbench, window| run(workbench, window, cx));
                 None
             }
-            None => Some(self.execute_command_with_menu_owner(&id, args, owner, window, cx)),
+            None => Some(self.execute_menu_command(&id, args, builtin_args, owner, window, cx)),
         };
-        self.extensions_viewlet.menu_store = None;
         self.appearance_editor.menu_terminal = None;
         if let Some(outcome) = outcome {
             super::keyboard::report_failure(outcome, cx);

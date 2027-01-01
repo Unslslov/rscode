@@ -85,6 +85,8 @@ pub(crate) struct WebviewMenuOwner {
     start: u32,
     instance: Option<webview::WebviewInstance>,
     document_generation: u64,
+    #[cfg(target_os = "linux")]
+    keyboard_generation: u64,
     edit_superseded: bool,
 }
 
@@ -689,7 +691,7 @@ impl Workbench {
             while let Some(event) = receiver.next().await {
                 // The workbench draws into every editor window. update_in can select the
                 // last one drawn, even for a click in a different window's webview.
-                if matches!(event.channel.as_str(), "did-focus" | "did-context-menu")
+                if matches!(event.channel.as_str(), "did-focus" | "did-context-menu" | "find-focus" | "find-hidden")
                     && let Ok(Some(target)) = workbench.read_with(cx, |workbench, _| {
                         let panel = workbench.webview_panels.panels.iter().find(|panel| panel.handle == event.id)?;
                         workbench.webview_panel_window(panel)
@@ -871,6 +873,8 @@ impl Workbench {
                     return;
                 }
                 let document_generation = panel.document_generation;
+                #[cfg(target_os = "linux")]
+                let keyboard_generation = panel.webview.as_ref().map_or(0, |page| page.view().keyboard_generation());
                 #[cfg(target_os = "macos")]
                 let element_focus = panel.webview.as_ref().and_then(|page| page.focus_handle(cx));
                 // webviewElement.ts: the menu at the press, with the `data-vscode-context` keys and the webview id.
@@ -894,6 +898,8 @@ impl Workbench {
                     start: self.extension_host_starts,
                     instance: None,
                     document_generation,
+                    #[cfg(target_os = "linux")]
+                    keyboard_generation,
                     edit_superseded: false,
                 };
                 if let Some(panel) = self.webview_panel_mut(&owner.handle) && let Some(webview) = panel.webview.as_mut() {
@@ -1254,7 +1260,7 @@ impl Workbench {
         #[cfg(target_os = "windows")]
         let focused = pending.generation == window.focus_request_generation() && page.has_keyboard();
         #[cfg(target_os = "linux")]
-        let focused = page.view().can_resume_menu(window);
+        let focused = page.view().can_resume_menu(window, pending.owner.keyboard_generation);
         #[cfg(target_os = "macos")]
         let focused = page.has_keyboard();
         focused.then_some(panel)
@@ -1616,6 +1622,8 @@ mod tests {
             window: cx.add_empty_window().update(|window, _| window.window_handle()),
             start: 0,
             document_generation: panel.document_generation,
+            #[cfg(target_os = "linux")]
+            keyboard_generation: 0,
             instance: None,
             edit_superseded: false,
         };

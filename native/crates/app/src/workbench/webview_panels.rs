@@ -2873,7 +2873,8 @@ mod tests {
                     assert_eq!(workbench.modal_group_open(), modal);
                     window.focus(&workbench.editor_focus, cx);
                     let keyboard = install_focused_menu_page(workbench, window);
-                    let page = workbench.webview_panel_mut("h1").unwrap().webview.as_ref().unwrap();
+                    let page = workbench.webview_panel_mut("h1").unwrap().webview.as_mut().unwrap();
+                    assert!(page.queued_scripts_for_test().is_empty());
                     page.view().test_window.set(Some(auxiliary));
                     show_panel_menu(workbench, json!({ "portItem": true, "preventDefaultContextMenuItems": true }), window, cx);
                     workbench.update_webview_panels(window, cx);
@@ -2900,27 +2901,33 @@ mod tests {
         let keyboard = Rc::new(Cell::new(false));
         let got_focus = Rc::new(Cell::new(None));
         for refocus in [false, true] {
-            let report = auxiliary.update(cx, |_, window, cx| {
-                workbench.update(cx, |workbench, cx| {
+            // Run one event turn. Between separate top-level updates GPUI can legitimately
+            // redraw the auxiliary window, which consumes its own GotFocus in claim_webviews.
+            auxiliary.update(cx, |_, window, cx| {
+                let report = workbench.update(cx, |workbench, cx| {
                     window.focus(&workbench.editor_focus, cx);
                     let panel = workbench.webview_panel_mut("h1").unwrap();
                     let page = Webview::for_focus_test("h1", got_focus.clone(), keyboard.clone());
                     page.view().test_window.set(Some(auxiliary));
+                    assert!(page.view().belongs_to(window));
                     panel.webview = Some(page);
                     keyboard.set(true);
                     got_focus.set(Some(window.focus_request_generation()));
                     page_report(panel, "did-focus")
-                })
-            }).unwrap();
-            main.update(cx, |_, window, cx| {
-                workbench.update(cx, |workbench, cx| {
-                    window.focus(&workbench.editor_focus, cx);
-                    workbench.update_webview_panels(window, cx);
-                    assert!(workbench.editor_focus.is_focused(window));
-                    assert!(keyboard.get() && got_focus.get().is_some());
                 });
-            }).unwrap();
-            auxiliary.update(cx, |_, window, cx| {
+                let generation = window.focus_request_generation();
+                main.update(cx, |_, main_window, cx| {
+                    workbench.update(cx, |workbench, cx| {
+                        main_window.focus(&workbench.editor_focus, cx);
+                        workbench.update_webview_panels(main_window, cx);
+                        let panel = workbench.webview_panel_mut("h1").unwrap();
+                        assert!(!panel.covered);
+                        assert!(!panel.webview.as_ref().unwrap().view().belongs_to(main_window));
+                        assert!(workbench.editor_focus.is_focused(main_window));
+                        assert!(keyboard.get());
+                        assert_eq!(got_focus.get(), Some(generation));
+                    });
+                }).unwrap();
                 workbench.update(cx, |workbench, cx| {
                     if refocus {
                         window.focus(&workbench.editor_focus, cx);

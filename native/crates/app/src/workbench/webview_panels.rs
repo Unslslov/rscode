@@ -34,6 +34,16 @@ pub(super) const WEBVIEW_INPUT: &str = "workbench.editors.webviewInput";
 /// mainThreadWebviewPanels.ts `WebviewViewTypeTransformer`: the editor's view type is the extension's with this prefix.
 const VIEW_TYPE_PREFIX: &str = "mainThreadWebview-";
 
+/// GPUI paints menus over its own views. WebView2 cuts their rectangles out of its child window.
+const HIDE_PANEL_UNDER_MENU: bool = !webview::DRAWN_BY_GPUI && !cfg!(target_os = "windows");
+
+/// A fresh document identity even when a disposed panel's handle is reused before the native view exists.
+fn next_document_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn normalize_webview_menu_focus(native_focused: bool, window: &mut Window, cx: &mut Context<Workbench>) {
     if native_focused {
@@ -53,20 +63,27 @@ pub struct WebviewPanels {
     pub(super) insets: Vec<super::editor_insets::EditorInset>,
     /// The view states the host heard last.
     view_states: Value,
-    /// The panel whose `webview/context` menu showed last, where its Cut, Copy and Paste run.
-    context_menu_panel: Option<String>,
+    /// The validated panel only while its menu action runs, including Cut, Copy, Paste and Copy Image.
+    pub(super) context_menu_panel: Option<WebviewMenuOwner>,
+    /// Only the image viewer asked to copy may answer with clipboard bytes.
+    pub(super) pending_image_copy: Option<String>,
 }
 
 #[derive(Clone)]
-pub(super) struct WebviewMenuOwner {
-    handle: String,
+pub(crate) struct WebviewMenuOwner {
+    pub(super) handle: String,
     instance: Option<webview::WebviewInstance>,
     document_generation: u64,
+    #[cfg(target_os = "windows")]
+    edit_superseded: bool,
 }
 
 impl WebviewMenuOwner {
     fn matches_document(&self, panel: &WebviewPanel) -> bool {
-        self.handle == panel.handle && self.document_generation == panel.document_generation
+        self.handle == panel.handle && self.document_generation == panel.document_generation && match &panel.webview {
+            Some(webview) => self.owns(webview),
+            None => self.instance.is_none(),
+        }
     }
 
     fn owns(&self, webview: &Webview) -> bool {
@@ -155,7 +172,7 @@ impl Workbench {
             "$disposeWebview" => {
                 if let Some((group, index)) = self.webview_editor_group(&handle) {
                     self.with_group(group, |workbench| workbench.editors.close(index));
-                    self.close_group_if_empty(group);
+                    self.close_group_if_empty(group, cx);
                     self.editors_changed(cx);
                 }
             }
@@ -263,7 +280,7 @@ impl Workbench {
             workbench.insert_moved_editor(editor);
         });
         if target != group {
-            self.close_group_if_empty(group);
+            self.close_group_if_empty(group, cx);
         }
         self.editors_changed(cx);
         if !preserve_focus {
@@ -402,27 +419,47 @@ impl Workbench {
     /// views (`webview::DRAWN_BY_GPUI`) the overlays draw over them instead (`over_webviews`), so the webview stays: hiding
     /// it there blanked its area, white in a light theme, for as long as a context menu showed.
     pub(super) fn webview_covered(&self) -> bool {
-        self.covered_by_overlay(self.context_menu.is_some())
+        self.webview_covered_beside_menu() || (self.context_menu.is_some() && !webview::DRAWN_BY_GPUI)
     }
 
-    fn covered_by_overlay(&self, menu: bool) -> bool {
-        let overlay = self.quick_inputs.current().is_some() || menu || !self.dialogs.is_empty();
+    /// `webview_covered` by anything but the context menu.
+    fn webview_covered_beside_menu(&self) -> bool {
+        let overlay = self.quick_inputs.current().is_some() || !self.dialogs.is_empty();
         self.keybindings_editor.open || (overlay && !webview::DRAWN_BY_GPUI)
     }
 
-    /// Runs each render: the active panel's webview exists, the others hide or are released, and a webview
-    /// gives the keyboard back once GPUI focused one of its own elements.
+    /// Keep a webview for each visible panel, including the active tab of an unfocused group. Hide or release
+    /// the others and return the keyboard when GPUI focuses one of its own elements.
     pub(super) fn update_webview_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.update_webview_views(cx);
         self.sync_media_fullscreen();
         let visible_views = self.visible_webview_views();
         let visible_editors = self.visible_editor_documents();
-        // WebView2 panels cut the open menu levels out of their child windows in webview_body.
-        let covered = self.covered_by_overlay(!cfg!(target_os = "windows") && self.context_menu.is_some());
+        // An editor window's menu uses that window's coordinates. WebView2 clips only in the owning window.
+        let covered = match self.auxiliary_windows.active() {
+            Some(_) if HIDE_PANEL_UNDER_MENU => self.webview_covered(),
+            _ => self.webview_covered_beside_menu(),
+        };
+        // shortcut: an overlay without a cutout hides the native webviews it overlaps.
+        let boxes: Vec<_> = match self.auxiliary_windows.active() {
+            None if !webview::DRAWN_BY_GPUI => {
+                let mut boxes = if HIDE_PANEL_UNDER_MENU { self.context_menu_bounds(window) } else { Vec::new() };
+                boxes.extend(self.drawn_hover_bounds());
+                boxes
+            }
+            _ => Vec::new(),
+        };
+        // The boxes are the main window's; a webview in an editor window has that window's coordinates.
+        let elsewhere: HashSet<String> = match boxes.is_empty() {
+            true => HashSet::new(),
+            false => self.webview_panels.panels.iter().map(|panel| &panel.handle).filter(|handle| self.webview_in_editor_window(handle)).cloned().collect(),
+        };
+        // The webview whose menu this is hides under it even where the menu is not over it: the right click's `did-focus`
+        // comes late and is ignored, so a press in it reaches the menu's block, which closes the menu.
+        let its_menu = self.context_menu.as_ref().and_then(|menu| menu.webview_panel.as_ref()).filter(|_| HIDE_PANEL_UNDER_MENU);
         // The modal part covers the grid's webviews.
-        let modal = self.modal_group_open().then(|| self.editors.group_tabs(crate::editor::MODAL_GROUP)).and_then(|(editors, active)| active.map(|index| &editors[index]));
-        let modal = modal.map(|editor| (editor.document().scheme.clone(), editor.document().path.clone(), editor.model_id));
-        let gpui_focus = window.focused(cx);
+        let modal = self.modal_active_editor().map(|editor| (editor.document().scheme.clone(), editor.document().path.clone(), editor.model_id));
+        let mut gpui_focused = window.focused(cx).is_some();
         let mut created = Vec::new();
         let mut revived = Vec::new();
         for panel in &mut self.webview_panels.panels {
@@ -437,13 +474,20 @@ impl Workbench {
                 revived.push(panel.handle.clone());
             }
             // GPUI draws what it paints later over an element's view (macOS): only a native view placed over GPUI hides.
-            panel.covered = !panel.has_element() && (covered || modal.as_ref().is_some_and(|modal| !panel.covers(modal)));
+            let under_box = !elsewhere.contains(&panel.handle) && boxes.iter().any(|over| over.intersects(&panel.bounds.get()));
+            panel.covered = !panel.has_element() && (covered || under_box || its_menu.is_some_and(|owner| owner.handle == panel.handle) || modal.as_ref().is_some_and(|modal| !panel.covers(modal)));
             match (&panel.webview, shown) {
                 (Some(webview), true) if panel.covered => webview.hide(),
-                #[cfg(target_os = "windows")]
-                (Some(webview), true) if webview.view().handoff.release_on_render(gpui_focus.as_ref(), self.context_menu.is_some()) => webview.release_keyboard(),
-                #[cfg(not(target_os = "windows"))]
-                (Some(webview), true) if gpui_focus.is_some() => webview.release_keyboard(),
+                (Some(webview), true) => {
+                    // A click can focus WebView2 a frame before the host page's 250 ms focus poll.
+                    if webview.take_native_focus(window) && gpui_focused && self.context_menu.is_none() && webview.has_keyboard() {
+                        window.blur(cx);
+                        gpui_focused = window.focused(cx).is_some();
+                    }
+                    if gpui_focused {
+                        webview.release_keyboard();
+                    }
+                }
                 (Some(webview), false) if panel.retain_context_when_hidden => webview.hide(),
                 (Some(_), false) => panel.webview = None,
                 _ => {}
@@ -583,11 +627,8 @@ impl Workbench {
 
     /// The scheme, path and model id of each group's active editor, the modal group's included while it is open.
     fn visible_editor_documents(&self) -> Vec<(String, PathBuf, u32)> {
-        let active = self.groups_including_modal().filter_map(|group| {
-            let (editors, active) = self.editors.group_tabs(group);
-            active.map(|index| (editors[index].document().scheme.clone(), editors[index].document().path.clone(), editors[index].model_id))
-        });
-        active.collect()
+        self.groups_including_modal().filter_map(|group| self.editors.group_active_tab(group))
+            .map(|editor| (editor.document().scheme.clone(), editor.document().path.clone(), editor.model_id)).collect()
     }
 
     /// webviewEditor.ts `setEditorVisible(false)` and `clearInput`: a panel's webview without `retainContextWhenHidden` is released
@@ -611,8 +652,6 @@ impl Workbench {
         let styles = self.webview_styles();
         let panel = self.webview_panel_mut(handle).expect("a shown panel");
         let mut webview = Webview::new_element(window, cx, &panel.handle, &panel.origin, &panel.extension_id, pre, local_resource_roots(&panel.content_options), events);
-        #[cfg(target_os = "windows")]
-        webview.view().handoff.release_on_render(window.focused(cx).as_ref(), false);
         webview.send("styles", styles);
         panel.webview = Some(webview);
         panel.update_content();
@@ -646,12 +685,13 @@ impl Workbench {
             let bytes = self.host.read_file(read.resource);
             return cx.spawn(async move |_, _| (read.respond)(bytes.await.ok().and_then(Result::ok))).detach();
         }
+        // A README must validate its mount and select the owning group before dispatching a returned key.
+        if event.id.starts_with("extension-editor-") {
+            return self.handle_extension_editor_event(&event.id, &event.channel, &event.data, window, cx);
+        }
         // A panel's view may be an element (macOS), which GPUI already gave its keys; the other webviews never are.
         if event.channel == "did-keydown" && self.webview_panel_mut(&event.id).is_none() {
             return page_keydown(&event.data, false, window, cx);
-        }
-        if event.id.starts_with("extension-editor-") {
-            return self.handle_extension_editor_event(&event.id, &event.channel, &event.data, window, cx);
         }
         if event.id.starts_with(super::editor_insets::INSET_ID_PREFIX) {
             return self.handle_editor_inset_event(event);
@@ -659,21 +699,33 @@ impl Workbench {
         if let Some(tab) = event.id.strip_prefix(super::notebook_editor::WEBVIEW_ID_PREFIX) {
             return self.handle_notebook_webview_event(tab.parse().unwrap_or_default(), &event.channel, &event.data, window, cx);
         }
-        if let Some(source) = &event.page_source {
-            let Some(page) = self.webview_panels.panels.iter().find(|panel| panel.handle == event.id).and_then(|panel| panel.webview.as_ref()) else { return };
-            if !source.matches(&page.instance()) {
-                return;
+        if matches!(event.channel.as_str(), "did-focus" | "did-context-menu") {
+            let Some(panel) = self.webview_panels.panels.iter().find(|panel| panel.handle == event.id) else { return };
+            match (&event.page_source, &panel.webview) {
+                (Some(source), Some(page)) if source.matches(&page.instance()) && self.webview_panel_shown(panel) => {}
+                #[cfg(test)]
+                (None, None) => {} // GPUI tests without a native view.
+                _ => return,
             }
-            // trackFocus reports transitions only. Use the actual sender's window, even
-            // when the user has already switched back before the next retry paint.
+            // Both reports can beat the first render after GotFocus. Neither may blur an
+            // editor that was focused again in the meantime, even with the same handle.
             #[cfg(target_os = "windows")]
-            if event.channel == "did-focus" {
-                // A poll queued before a later focus change must not take the keyboard back.
+            if let Some(page) = &panel.webview {
                 let view = page.view();
-                if self.context_menu.is_some() || !view.handoff.accepts_report(page.has_keyboard(), window.focused(cx).as_ref()) {
+                if !view.belongs_to(window) || (event.channel == "did-focus" && self.context_menu.is_some()) {
                     return;
                 }
-                self.cancel_pending_panel_focus(&view);
+                let gpui_focused = window.focused(cx).is_some();
+                let has_keyboard = page.has_keyboard();
+                if !view.accepts_report(has_keyboard, gpui_focused, window.focus_request_generation()) {
+                    if has_keyboard && gpui_focused {
+                        page.release_keyboard();
+                    }
+                    return;
+                }
+                if event.channel == "did-focus" {
+                    self.cancel_pending_panel_focus(&view);
+                }
             }
         }
         let its_menu_open = self.context_menu.as_ref().and_then(|menu| menu.webview_panel.as_ref()).is_some_and(|owner| owner.handle == event.id);
@@ -694,8 +746,12 @@ impl Workbench {
                 self.handle_release_notes_message(&message);
             }
             "onmessage" if panel.media.is_some() => {
-                let message = data["message"].as_str().and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default();
-                self.handle_media_preview_message(&event.id, &message, window, cx);
+                let message: Value = data["message"].as_str().and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default();
+                if message["type"] == "copy-image" {
+                    self.finish_image_copy(&event.id, data, cx);
+                } else {
+                    self.handle_media_preview_message(&event.id, &message, window, cx);
+                }
             }
             "onmessage" => {
                 // serializeWebviewMessage ran in the host page's bridge: JSON text, the ArrayBuffers as base64.
@@ -784,6 +840,8 @@ impl Workbench {
                     return;
                 }
                 let document_generation = panel.document_generation;
+                #[cfg(target_os = "macos")]
+                let element_focus = panel.webview.as_ref().and_then(|page| page.focus_handle(cx));
                 // webviewElement.ts: the menu at the press, with the `data-vscode-context` keys and the webview id.
                 let (view_type, origin) = (panel.view_type.clone(), panel.bounds.get().origin);
                 let mut context = self.key_context(window);
@@ -803,6 +861,8 @@ impl Workbench {
                     handle: event.id,
                     instance: None,
                     document_generation,
+                    #[cfg(target_os = "windows")]
+                    edit_superseded: false,
                 };
                 if let Some(panel) = self.webview_panel_mut(&owner.handle) && let Some(webview) = panel.webview.as_mut() {
                     owner.instance = Some(webview.instance());
@@ -817,9 +877,12 @@ impl Workbench {
                 }
                 self.show_context_menu_actions(actions, &context, anchor, vec![Value::Object(arg)], window, cx);
                 if let Some(menu) = &mut self.context_menu {
-                    self.webview_panels.context_menu_panel = Some(owner.handle.clone());
                     #[cfg(target_os = "windows")]
                     {
+                        menu.webview_to_return = Some(owner.clone());
+                    }
+                    #[cfg(target_os = "macos")]
+                    if element_focus.is_some() && menu.focus_to_return == element_focus {
                         menu.webview_to_return = Some(owner.clone());
                     }
                     menu.webview_panel = Some(owner);
@@ -1085,14 +1148,31 @@ impl Workbench {
     /// On Windows the host page leaves paste shortcuts to WebView2.
     /// shortcut: a custom menu's item (`action-menu-item`) with the focus does not count as the active webview editor's.
     pub(super) fn run_in_webview(&mut self, command: &str, args: &[Value]) -> bool {
-        let webview = if args.first().is_some_and(|arg| arg.get("webview").is_some()) {
-            let Some(handle) = self.webview_panels.context_menu_panel.clone() else { return false };
-            self.webview_panel_mut(&handle).and_then(|panel| panel.webview.as_mut())
-        } else {
-            let panels = self.webview_panels.panels.iter_mut().filter_map(|panel| panel.webview.as_mut());
-            let insets = self.webview_panels.insets.iter_mut().filter_map(|inset| inset.webview.as_mut());
-            panels.chain(insets).chain(self.notebook_views.webviews_mut()).find(|webview| webview.has_keyboard())
-        };
+        // mediaPreviewActions.ts `registerImageViewerCopyCommand`: a focused viewer copies the image, not a selection.
+        if command == "copy" && args.is_empty()
+            && let Some(panel) = self.active_media_panel()
+            && panel.webview.as_ref().is_some_and(Webview::has_keyboard)
+            && self.request_image_copy(panel.handle.clone())
+        {
+            return true;
+        }
+        if args.first().is_some_and(|arg| arg.get("webview").is_some()) {
+            // Even an expired webview menu command must not fall through to the editor or another page.
+            let Some(owner) = &self.webview_panels.context_menu_panel else { return true };
+            #[cfg(target_os = "windows")]
+            if owner.edit_superseded {
+                return true;
+            }
+            if let Some(panel) = self.webview_panels.panels.iter_mut().find(|panel| panel.handle == owner.handle)
+                && let Some(webview) = panel.webview.as_mut()
+            {
+                webview.edit_from_menu(command);
+            }
+            return true;
+        }
+        let panels = self.webview_panels.panels.iter_mut().filter_map(|panel| panel.webview.as_mut());
+        let insets = self.webview_panels.insets.iter_mut().filter_map(|inset| inset.webview.as_mut());
+        let webview = panels.chain(insets).chain(self.notebook_views.webviews_mut()).find(|webview| webview.has_keyboard());
         let Some(webview) = webview else { return false };
         webview.edit_command(command);
         true
@@ -1101,19 +1181,67 @@ impl Workbench {
     /// The clip belongs to the host, but only the original document may take the keyboard back.
     #[cfg(target_os = "windows")]
     pub(super) fn finish_webview_menu(&self, owner: &WebviewMenuOwner, window: &Window, return_focus: bool) {
-        let Some((panel, restore)) = self.webview_menu_target(owner, return_focus) else { return };
+        let Some((panel, current)) = self.webview_menu_target(owner) else { return };
         let Some(webview) = panel.webview.as_ref().filter(|webview| owner.owns(webview)) else { return };
-        if !restore {
+        if !return_focus || !current || panel.covered {
             webview.view().clear_menu_after_dismissal(window);
         } else if self.prepare_panel_focus(webview, window, true) {
             webview.take_keyboard();
         }
     }
 
-    #[cfg(target_os = "windows")]
-    fn webview_menu_target(&self, owner: &WebviewMenuOwner, return_focus: bool) -> Option<(&WebviewPanel, bool)> {
+    /// Keep the host for clip cleanup even when its document can no longer receive a command or focus.
+    pub(super) fn webview_menu_target(&self, owner: &WebviewMenuOwner) -> Option<(&WebviewPanel, bool)> {
         let panel = self.webview_panels.panels.iter().find(|panel| panel.handle == owner.handle)?;
-        Some((panel, return_focus && !panel.covered && owner.matches_document(panel)))
+        Some((panel, owner.matches_document(panel) && self.webview_panel_shown(panel)))
+    }
+
+    /// A delayed edit must not take focus from a newer GPUI request, another native child,
+    /// or an overlay that has not yet hidden the page. Other handlers keep their menu context.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn resume_webview_menu(&self, mut owner: WebviewMenuOwner, generation: u64, window: &Window) -> WebviewMenuOwner {
+        owner.edit_superseded = generation != window.focus_request_generation() || !window.is_window_active() || self.webview_covered()
+            || !self.webview_panels.panels.iter().any(|panel| {
+                !panel.covered && owner.matches_document(panel) && panel.webview.as_ref().is_some_and(Webview::has_keyboard)
+            });
+        owner
+    }
+
+    /// The handler can run after extension activation. Recheck the page immediately before calling
+    /// it and hide the caller's target from nested commands, even when a handler returns Pending.
+    pub(crate) fn with_webview_menu_target<R>(&mut self, owner: Option<WebviewMenuOwner>, run: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if owner.is_none() && self.webview_panels.context_menu_panel.is_none() {
+            return Some(run(self));
+        }
+        if let Some(owner) = &owner
+            && !matches!(self.webview_menu_target(owner), Some((_, true)))
+        {
+            return None;
+        }
+        let previous = std::mem::replace(&mut self.webview_panels.context_menu_panel, owner);
+        let result = run(self);
+        self.webview_panels.context_menu_panel = previous;
+        Some(result)
+    }
+
+    /// A retained page can disappear before render. Each window has its own grid, whose
+    /// `bounds` omit the groups hidden when another group is maximized (editorPart.ts).
+    fn webview_panel_shown(&self, panel: &WebviewPanel) -> bool {
+        use super::{editor_groups::MAIN_PART, layout::Part};
+        if let Some(modal) = self.modal_active_editor() {
+            return panel.shows(modal);
+        }
+        if panel.scheme == WEBVIEW_VIEW_SCHEME {
+            return self.tree_views.views.iter().any(|view| view.webview && view.id == panel.view_type && self.tree_view_body_visible(view.id));
+        }
+        let shows = |group| self.editors.group_active_tab(group).is_some_and(|editor| panel.shows(editor));
+        let main = self.is_part_visible(Part::Editor).then_some(MAIN_PART);
+        main.into_iter().chain(self.auxiliary_windows.part_ids()).any(|part| {
+            match self.editor_groups.part_grid(part) {
+                Some(grid) => grid.bounds().into_iter().any(|(group, _)| shows(group)),
+                None => self.part_active_group(part).is_some_and(shows),
+            }
+        })
     }
 
     /// Replacing the menu skips hide_context_menu. Notify the old page once, without moving focus.
@@ -1126,11 +1254,11 @@ impl Workbench {
     /// `onDidHideContextMenu`: the page drops its `vscode-context-menu-visible` class, and gets back the selection the
     /// menu's keyboard took (`Webview::restore_selection`) before the menu's command runs.
     pub(super) fn webview_context_menu_hidden(&mut self, owner: &WebviewMenuOwner) {
+        let Some((_, current)) = self.webview_menu_target(owner) else { return };
         let Some(panel) = self.webview_panel_mut(&owner.handle) else { return };
-        let same_document = owner.matches_document(panel);
         if let Some(webview) = panel.webview.as_mut().filter(|webview| owner.owns(webview)) {
             webview.send("set-context-menu-visible", json!({ "visible": false }));
-            if same_document {
+            if current {
                 webview.restore_selection();
             }
         }
@@ -1138,6 +1266,11 @@ impl Workbench {
 
     pub(super) fn webview_panel_mut(&mut self, handle: &str) -> Option<&mut WebviewPanel> {
         self.webview_panels.panels.iter_mut().find(|panel| panel.handle == handle)
+    }
+
+    /// The panel's editor is in an editor window, not in the main one (as the modal group and a webview view are).
+    fn webview_in_editor_window(&self, handle: &str) -> bool {
+        self.webview_editor_group(handle).and_then(|(group, _)| self.part_of_group(group)).is_some_and(|part| part != super::editor_groups::MAIN_PART)
     }
 
     /// The group and index of the editor that shows the panel, including the modal group.
@@ -1170,7 +1303,7 @@ impl WebviewPanel {
             state: Value::Null,
             icon: None,
             webview: None,
-            document_generation: 0,
+            document_generation: next_document_generation(),
             first_load_messages: Some(Vec::new()),
             custom,
             editor: None,
@@ -1215,7 +1348,7 @@ impl WebviewPanel {
     /// webviewElement.ts `doUpdateContent`.
     pub(super) fn update_content(&mut self) {
         // A content message replaces the inner document without replacing the native host.
-        self.document_generation = self.document_generation.wrapping_add(1);
+        self.document_generation = next_document_generation();
         let Some(webview) = &mut self.webview else { return };
         // A pending menu focus return belongs to the old document. An explicit panel focus survives.
         #[cfg(target_os = "windows")]
@@ -1281,10 +1414,9 @@ fn prevented_by_host_page(data: &Value) -> bool {
     (meta && [90, 89, 80, 70, 83, 67, 86, 88].contains(&key_code)) || (data["shiftKey"] == true && key_code == 45)
 }
 
-/// webview.ts `handleKeyEvent`: every webview hands a key its host page sent back (`did-keydown`) to the keybindings.
-/// The extension editor's README, the welcome page's media, an editor inset and a notebook's outputs included: on Linux
-/// their view takes its keys from GPUI (`webview::page_takes_keystroke`), so this is the only way a key typed into them
-/// reaches a keybinding. An `element`'s view leaves GPUI each key its page did not prevent, and GPUI dispatches that
+/// webviewElement.ts `handleKeyEvent` hands a key returned by a live page (`did-keydown`) to the keybindings.
+/// On Linux the view takes its keys from GPUI (`webview::page_takes_keystroke`), so this is the only way a key
+/// reaches a binding. An `element`'s view leaves GPUI each key its page did not prevent, and GPUI dispatches that
 /// from the element: dispatching it here too would run its binding twice (Cmd+W would close two editors).
 pub(super) fn page_keydown(data: &Value, element: bool, window: &mut Window, cx: &mut App) {
     // Deferred: the keystroke interceptors update the workbench, which the webview's event handler is updating.
@@ -1293,9 +1425,9 @@ pub(super) fn page_keydown(data: &Value, element: bool, window: &mut Window, cx:
     }
 }
 
-/// The GPUI element that had the focus at a webview's last render. A click into the webview gives it the native keyboard
-/// at once, but GPUI's focus stays where it was until the host page reports `did-focus`, up to 250 ms later
-/// (docs/webviews.md, Traps). A render in between must not take the keyboard back, so only a focus that moved does.
+/// The last GPUI focus observed by a webview. A native click gives the view the keyboard while GPUI can still
+/// report the old focus handle. The page's `did-focus` may follow up to 250 ms later (docs/webviews.md, Traps).
+/// Only a change of focus on the GPUI side should take the keyboard back during that interval.
 #[derive(Default)]
 pub(super) struct GpuiFocus(pub(super) Option<FocusHandle>);
 
@@ -1388,7 +1520,13 @@ mod tests {
     #[test]
     fn content_refresh_invalidates_a_menu_focus_return() {
         let mut panel = WebviewPanel::new("panel".into(), WEBVIEW_PANEL_SCHEME.into(), PathBuf::new(), "test", String::new(), &Value::Null, Value::Null, false, None);
-        let owner = WebviewMenuOwner { handle: panel.handle.clone(), document_generation: panel.document_generation, instance: None };
+        let owner = WebviewMenuOwner {
+            handle: panel.handle.clone(),
+            document_generation: panel.document_generation,
+            instance: None,
+            #[cfg(target_os = "windows")]
+            edit_superseded: false,
+        };
         assert!(owner.matches_document(&panel));
         panel.update_content();
         assert!(!owner.matches_document(&panel));
@@ -1547,6 +1685,139 @@ mod tests {
         assert!(!covered(cx));
     }
 
+    /// A status bar entry's tooltip that opens over a webview view showed behind its native view: the webview hides
+    /// while the hover covers it, and stays for a hover elsewhere. Where GPUI draws the views, the hover draws over them.
+    #[gpui::test]
+    fn a_hover_over_a_webview_covers_it(cx: &mut gpui::TestAppContext) {
+        use super::super::hover::{HoverContent, HoverOptions};
+        use gpui::{Bounds, point, px, size};
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        let init = json!({ "title": "Preview", "panelOptions": {}, "webviewOptions": {} });
+        let covered = |cx: &mut gpui::VisualTestContext| {
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.update_webview_panels(window, cx);
+                workbench.webview_panels.panels[0].covered
+            })
+        };
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_webview_request("$createWebviewPanel", &[json!({ "id": "ext" }), json!("h1"), json!("preview"), init, json!({ "viewColumn": 0 })], window, cx)));
+        // The side bar takes the window's left, beside the editor's webview.
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.toggleSidebarVisibility", Vec::new(), window, cx)));
+        cx.run_until_parked();
+        assert!(!covered(cx));
+        let placed = workbench.read_with(cx, |workbench, _| workbench.webview_panels.panels[0].bounds.get());
+        assert!(placed.origin.x > px(200.), "the webview leaves room on its left: {placed:?}");
+
+        // The hover of an entry at `entry`, drawn above it.
+        let hover_at = |entry: Bounds<gpui::Pixels>, cx: &mut gpui::VisualTestContext| {
+            workbench.update_in(cx, |workbench, window, cx| workbench.show_managed_hover(format!("status-entry-hover-{:?}", entry.origin.x), HoverContent::Text("5h 0% · wk 14%".into()), HoverOptions::status_bar(), entry, window, cx));
+            cx.run_until_parked();
+            covered(cx)
+        };
+        // An entry under the webview: its tooltip opens over it.
+        assert_eq!(hover_at(Bounds::new(point(placed.center().x, placed.bottom()), size(px(80.), px(22.))), cx), !webview::DRAWN_BY_GPUI);
+        // An entry left of the webview: the webview stays.
+        assert!(!hover_at(Bounds::new(point(px(0.), placed.bottom()), size(px(20.), px(22.))), cx));
+
+        workbench.update(cx, |workbench, cx| workbench.dismiss_hover(cx));
+        workbench.update(cx, |workbench, _| assert!(!workbench.hovers.is_shown()));
+        assert!(!covered(cx));
+    }
+
+    /// The Help menu beside a webview editor blanked it. A menu leaves unrelated views alone.
+    /// WebView2 clips the overlapping area and GPUI draws the menu over its own views.
+    #[gpui::test]
+    fn a_menu_covers_only_the_webviews_under_it(cx: &mut gpui::TestAppContext) {
+        use crate::menus::MenuAction;
+        use gpui::{point, px, size};
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        let init = json!({ "title": "Preview", "panelOptions": {}, "webviewOptions": {} });
+        let covered = |cx: &mut gpui::VisualTestContext| {
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.update_webview_panels(window, cx);
+                workbench.webview_panels.panels[0].covered
+            })
+        };
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_webview_request("$createWebviewPanel", &[json!({ "id": "ext" }), json!("h1"), json!("preview"), init, json!({ "viewColumn": 0 })], window, cx)));
+        // The side bar takes the window's left, beside the editor's webview.
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.toggleSidebarVisibility", Vec::new(), window, cx)));
+        cx.run_until_parked();
+        assert!(!covered(cx));
+        let placed = workbench.read_with(cx, |workbench, _| workbench.webview_panels.panels[0].bounds.get());
+
+        let command = || MenuAction::Command { id: "port.item".into(), title: "Item".into(), enabled: true, checked: false, alt: None };
+        let menu_at = |position: gpui::Point<Pixels>, cx: &mut gpui::VisualTestContext| {
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.hide_context_menu(window, cx);
+                workbench.show_context_menu_actions(vec![command()], &Default::default(), Bounds::new(position, size(px(0.), px(0.))), Vec::new(), window, cx);
+            });
+            cx.run_until_parked();
+            let menu = workbench.update_in(cx, |workbench, window, _| workbench.context_menu_bounds(window)[0]);
+            (menu, covered(cx))
+        };
+        let (menu, hidden) = menu_at(point(px(0.), placed.center().y), cx);
+        assert!(menu.right() < placed.left(), "the menu {menu:?} is left of the webview {placed:?}");
+        assert!(!hidden, "a menu beside the webview leaves it");
+        // Opened with Alt held, the same menu shows its wider alt title and reaches over the webview.
+        let alt_menu = vec![MenuAction::Command { id: "port.item".into(), title: "Item".into(), enabled: true, checked: false, alt: Some(("port.alt".into(), "A long alternative title ".repeat(6))) }];
+        for (modifiers, over) in [(Modifiers::none(), false), (Modifiers::alt(), true)] {
+            cx.simulate_modifiers_change(modifiers);
+            workbench.update_in(cx, |workbench, window, cx| {
+                workbench.hide_context_menu(window, cx);
+                workbench.show_context_menu_actions(alt_menu.clone(), &Default::default(), Bounds::new(point(px(0.), placed.center().y), size(px(0.), px(0.))), Vec::new(), window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(covered(cx), over && cfg!(target_os = "macos"), "alt {over}");
+        }
+        cx.simulate_modifiers_change(Modifiers::none());
+        let (_, hidden) = menu_at(point(px(0.), placed.center().y), cx);
+        assert!(!hidden);
+        // A submenu that reaches over the webview follows the same rule.
+        workbench.update(cx, |workbench, _| {
+            let submenu = super::super::context_menu::MenuLevel { actions: vec![command()], origin: placed.origin, width: 162., focused: None, parent: Some(0), scroll: Default::default() };
+            workbench.context_menu.as_mut().expect("the menu is open").levels.push(submenu);
+        });
+        assert_eq!(covered(cx), cfg!(target_os = "macos"));
+
+        // A submenu can extend past the bottom after a resize. Its covering box follows
+        // the clamped panel, including when it is tall enough to scroll.
+        workbench.update_in(cx, |workbench, window, _| {
+            let viewport = window.viewport_size();
+            let level = &mut workbench.context_menu.as_mut().unwrap().levels[1];
+            level.origin.y = viewport.height + px(100.);
+            level.actions = vec![command(); 256];
+            let clipped = workbench.context_menu_bounds(window)[1];
+            assert_eq!(clipped.origin.y, px(0.));
+            assert_eq!(clipped.size.height, viewport.height);
+        });
+        assert_eq!(menu_at(placed.center(), cx).1, cfg!(target_os = "macos"));
+        workbench.update_in(cx, |workbench, window, cx| workbench.hide_context_menu(window, cx));
+        assert!(!covered(cx));
+
+        // A webview in an editor window has that window's coordinates: the main window's menu is not over it.
+        let main = cx.update(|window, _| window.window_handle());
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.action.moveEditorToNewWindow", Vec::new(), window, cx)));
+        cx.run_until_parked();
+        // `update_in` picks the window the workbench last drew in, so this names the main one.
+        let hidden = main.update(cx, |_, window, cx| {
+            workbench.update(cx, |workbench, cx| {
+                workbench.window_activated(None, cx);
+                assert!(workbench.webview_in_editor_window("h1"));
+                workbench.webview_panels.panels[0].bounds.set(placed);
+                workbench.show_context_menu_actions(vec![command()], &Default::default(), Bounds::new(placed.center(), size(px(0.), px(0.))), Vec::new(), window, cx);
+                assert!(workbench.context_menu_bounds(window)[0].intersects(&placed));
+                workbench.update_webview_panels(window, cx);
+                workbench.webview_panels.panels[0].covered
+            })
+        });
+        assert!(!hidden.unwrap());
+    }
+
     /// webviewEditorInput.ts `resource` is `webview-panel/webview-<providerId>-<resourceId>`, the provider id the view
     /// type `$createWebviewPanel` was given (mainThreadWebviewPanels.ts `providedViewType`) and the one a revived panel
     /// stored: Claude Code's `editor/title` Open action opens a second chat tab only when that resource names its view type.
@@ -1585,6 +1856,542 @@ mod tests {
             let claimed = workbench.update_in(cx, |workbench, window, cx| workbench.custom_text_editor_undo(id, |_| None, window, cx).is_some());
             assert!(!claimed, "{id}");
         }
+    }
+
+    fn add_menu_panel(workbench: &mut Workbench, handle: &str, window: &mut Window, cx: &mut Context<Workbench>) {
+        let init = json!({ "title": "Preview", "panelOptions": { "retainContextWhenHidden": true }, "webviewOptions": {} });
+        let show = json!({ "viewColumn": 1, "preserveFocus": true });
+        drop(workbench.handle_webview_request("$createWebviewPanel", &[json!({ "id": "ext" }), json!(handle), json!("preview"), init, show], window, cx));
+    }
+
+    fn menu_window(cx: &mut gpui::TestAppContext) -> (gpui::Entity<Workbench>, &mut gpui::VisualTestContext) {
+        menu_window_with_host(cx, crate::host_sync::HostSync::new(std::sync::mpsc::channel().0))
+    }
+
+    fn menu_window_with_host(cx: &mut gpui::TestAppContext, host: crate::host_sync::HostSync) -> (gpui::Entity<Workbench>, &mut gpui::VisualTestContext) {
+        use crate::menus::{Entry, MenuId, MenuItem};
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, None, crate::languages::Languages::new(&[]), crate::default_settings(), host, cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            window.activate_window();
+            workbench.open_untitled(None, window, cx);
+            add_menu_panel(workbench, "h2", window, cx);
+            add_menu_panel(workbench, "h1", window, cx);
+            window.focus(&workbench.editor_focus, cx);
+            let entry = Entry::Command { id: "port.item".into(), precondition: None, toggled: None, alt: None };
+            let when = crate::contextkey::Expr::deserialize("webviewId == 'preview' && portItem");
+            workbench.menus.push(MenuItem { menu: MenuId::WebviewContext, entry, title: "Port Item".into(), group: "navigation".into(), order: 0., when });
+        });
+        cx.run_until_parked();
+        (workbench, cx)
+    }
+
+    fn page_report(panel: &WebviewPanel, channel: &str) -> WebviewEvent {
+        let data = match channel {
+            "did-context-menu" => json!({ "documentGeneration": panel.document_generation.to_string(), "context": {} }),
+            _ => Value::Null,
+        };
+        WebviewEvent { page_source: panel.webview.as_ref().map(Webview::instance), id: panel.handle.clone(), channel: channel.into(), data, read: None }
+    }
+
+    fn show_panel_menu(workbench: &mut Workbench, context: Value, window: &mut Window, cx: &mut Context<Workbench>) {
+        let mut event = page_report(workbench.webview_panel_mut("h1").unwrap(), "did-context-menu");
+        event.data["context"] = context;
+        workbench.handle_webview_event(event, window, cx);
+        let menu = workbench.context_menu.as_mut().expect("the visible panel opens a menu");
+        assert_eq!(menu.webview_panel.as_ref().unwrap().handle, "h1");
+        menu.primary_action_storage_key = Some("test.webviewMenu".into());
+        menu.remember_primary_action = true;
+    }
+
+    #[cfg(target_os = "windows")]
+    fn install_focused_menu_page(workbench: &mut Workbench, window: &Window) -> Rc<Cell<bool>> {
+        let keyboard = Rc::new(Cell::new(true));
+        let got_focus = Rc::new(Cell::new(Some(window.focus_request_generation())));
+        workbench.webview_panel_mut("h1").unwrap().webview = Some(Webview::for_focus_test("h1", got_focus, keyboard.clone()));
+        keyboard
+    }
+
+    /// commandService.ts waits for onCommand even when the clipboard command is already registered.
+    #[gpui::test]
+    fn webview_menu_activation_keeps_only_the_invocation_for_the_current_document(cx: &mut gpui::TestAppContext) {
+        const PASTE: &str = "editor.action.clipboardPasteAction";
+        let pending_paste = || {
+            let (sender, host) = std::sync::mpsc::channel();
+            let mut sync = crate::host_sync::HostSync::new(sender);
+            sync.installed_extensions_registered = true;
+            sync.activation_events.insert(format!("onCommand:{PASTE}"));
+            (sync, host)
+        };
+        let activate = |host: &std::sync::mpsc::Receiver<crate::host_sync::HostMessage>| {
+            let event = format!("onCommand:{PASTE}");
+            let mut replies = host.try_iter().filter(|message| message.method == "$activateByEvent" && message.args[0].as_str() == Some(event.as_str()));
+            replies.next().expect("Paste awaits activation").reply.unwrap().send(Ok(Value::Null)).unwrap();
+            assert!(replies.next().is_none());
+        };
+
+        // Keep the panel visible and its document intact. Paste requires the page to
+        // still own the keyboard when activation completes, even before the next render.
+        #[cfg(target_os = "windows")]
+        for change in ["none", "editor", "editor then blur", "quick input", "native focus lost", "inactive window"] {
+            let (sync, host) = pending_paste();
+            let (workbench, cx) = menu_window_with_host(cx, sync);
+            let pastes = |workbench: &mut Workbench| {
+                let page = workbench.webview_panel_mut("h1").unwrap().webview.as_mut().unwrap();
+                page.queued_scripts_for_test().iter().filter(|script| script.contains(r#""execCommand", "paste""#)).count()
+            };
+            let (owner, keyboard) = workbench.update_in(cx, |workbench, window, cx| {
+                let keyboard = install_focused_menu_page(workbench, window);
+                assert_eq!(pastes(workbench), 0);
+                show_panel_menu(workbench, json!({}), window, cx);
+                let owner = workbench.context_menu.as_ref().unwrap().webview_panel.clone().unwrap();
+                workbench.update_webview_panels(window, cx);
+                assert!(!keyboard.get());
+                workbench.run_context_menu_item(0, 2, false, window, cx);
+                assert!(keyboard.get() && window.focused(cx).is_none());
+                assert_eq!(pastes(workbench), 0, "Paste is still waiting for activation");
+                let generation = window.focus_request_generation();
+                match change {
+                    "editor" | "editor then blur" => {
+                        assert_ne!(workbench.editors.id, workbench.webview_editor_group("h1").unwrap().0);
+                        window.focus(&workbench.editor_focus, cx);
+                        assert_ne!(generation, window.focus_request_generation());
+                        if change == "editor then blur" {
+                            window.blur(cx);
+                        }
+                        assert!(keyboard.get(), "the native child still has the keyboard before render");
+                    }
+                    "quick input" => {
+                        use crate::main_thread_quick_open::Owner;
+                        use crate::quick_input::{Kind, QuickInput};
+                        let id = workbench.quick_inputs.add(QuickInput::new(0, Kind::QuickPick), Owner::Session(1));
+                        workbench.show_quick_input(id, window, cx);
+                    }
+                    "native focus lost" => {
+                        workbench.webview_panel_mut("h1").unwrap().webview.as_ref().unwrap().hide();
+                        assert!(!keyboard.get() && generation == window.focus_request_generation());
+                    }
+                    _ => {}
+                }
+                (owner, keyboard)
+            });
+            if change == "inactive window" {
+                cx.deactivate_window();
+            }
+            let reads = cx.clipboard_read_count();
+            activate(&host);
+            cx.run_until_parked();
+            assert_eq!(cx.clipboard_read_count(), reads, "{change} must not fall through to a GPUI input");
+            workbench.update_in(cx, |workbench, window, _| {
+                assert!(workbench.webview_menu_target(&owner).unwrap().1);
+                assert_eq!(pastes(workbench), usize::from(change == "none"), "{change}");
+                assert!(workbench.webview_panels.context_menu_panel.is_none());
+                match change {
+                    "editor" => assert!(workbench.editor_focus.is_focused(window)),
+                    "quick input" => assert!(workbench.quick_inputs.focus.is_focused(window)),
+                    "native focus lost" => assert!(!keyboard.get()),
+                    "inactive window" => assert!(!window.is_window_active()),
+                    _ => assert!(keyboard.get()),
+                }
+            });
+        }
+
+        // An extension can override Paste. It keeps its command context independently of focus.
+        let (sync, host) = pending_paste();
+        let (workbench, cx) = menu_window_with_host(cx, sync);
+        let runs = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let executed = runs.clone();
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.commands.register("port.probe", |workbench, _, _, _| {
+                assert!(workbench.webview_panels.context_menu_panel.is_none(), "an unrelated command has no menu target");
+                Outcome::done()
+            });
+            workbench.commands.register(PASTE, move |workbench, args, window, cx| {
+                assert_eq!(workbench.webview_panels.context_menu_panel.as_ref().unwrap().handle, "h1");
+                drop(workbench.execute_command("port.probe", Vec::new(), window, cx));
+                assert_eq!(workbench.webview_panels.context_menu_panel.as_ref().unwrap().handle, "h1");
+                executed.borrow_mut().push(args[0]["request"].clone());
+                Outcome::done()
+            });
+            // Both clicks wait on the same activation. Only the later document survives it.
+            for request in ["replaced", "current"] {
+                drop(workbench.handle_webview_request("$setHtml", &[json!("h1"), json!(request)], window, cx));
+                show_panel_menu(workbench, json!({ "request": request }), window, cx);
+                workbench.run_context_menu_item(0, 2, false, window, cx);
+                assert!(workbench.context_menu.is_none() && workbench.webview_panels.context_menu_panel.is_none());
+            }
+            window.focus(&workbench.editor_focus, cx);
+            drop(workbench.execute_command("port.probe", Vec::new(), window, cx));
+        });
+        cx.run_until_parked();
+        assert!(runs.borrow().is_empty());
+        activate(&host);
+        cx.run_until_parked();
+        assert_eq!(*runs.borrow(), [json!("current")]);
+        workbench.update_in(cx, |workbench, window, cx| {
+            assert!(workbench.webview_panels.context_menu_panel.is_none());
+            show_panel_menu(workbench, json!({ "request": "synchronous" }), window, cx);
+            workbench.run_context_menu_item(0, 2, false, window, cx);
+            assert_eq!(*runs.borrow(), [json!("current"), json!("synchronous")]);
+            assert!(workbench.webview_panels.context_menu_panel.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn webview_menu_dispatch_requires_the_original_document(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = menu_window(cx);
+        let runs = Rc::new(std::cell::RefCell::new(Vec::new()));
+        workbench.update_in(cx, |workbench, window, cx| {
+            for id in ["editor.action.clipboardPasteAction", "port.item"] {
+                let runs = runs.clone();
+                workbench.commands.register(id, move |workbench, args, _, _| {
+                    assert!(workbench.context_menu.is_none());
+                    assert_eq!(workbench.webview_panels.context_menu_panel.as_ref().unwrap().handle, "h1");
+                    runs.borrow_mut().push((id, args));
+                    Outcome::done()
+                });
+            }
+            show_panel_menu(workbench, json!({}), window, cx);
+            drop(workbench.handle_webview_request("$setHtml", &[json!("h1"), json!("<p>Replacement</p>")], window, cx));
+            // End selects Paste. The old keyboard action cannot reach the replacement or the editor.
+            for key in ["end", "enter"] {
+                assert!(workbench.context_menu_key(&Keystroke::parse(key).unwrap(), window, cx));
+            }
+            assert!(workbench.context_menu.is_none() && workbench.webview_panels.context_menu_panel.is_none());
+            assert!(workbench.editor_focus.is_focused(window));
+            let contributed = json!({ "portItem": true, "preventDefaultContextMenuItems": true });
+            show_panel_menu(workbench, contributed.clone(), window, cx);
+            drop(workbench.handle_webview_request("$setHtml", &[json!("h1"), json!("<p>Another frame</p>")], window, cx));
+            // A pointer or accessibility press takes the same path before saving the selected action.
+            workbench.run_context_menu_item(0, 0, false, window, cx);
+            assert!(workbench.context_menu.is_none() && workbench.webview_panels.context_menu_panel.is_none());
+            assert!(runs.borrow().is_empty());
+            assert!(workbench.workspace_storage.lock().unwrap().get("test.webviewMenu").is_none());
+
+            show_panel_menu(workbench, contributed, window, cx);
+            workbench.webview_panel_mut("h1").unwrap().covered = true;
+            workbench.run_context_menu_item(0, 0, false, window, cx);
+            assert_eq!(*runs.borrow(), [("port.item", vec![json!({ "portItem": true, "preventDefaultContextMenuItems": true, "webview": "preview" })])]);
+            assert_eq!(workbench.workspace_storage.lock().unwrap().get("test.webviewMenu"), Some("port.item"));
+            assert!(workbench.webview_panels.context_menu_panel.is_none(), "dismissal does not leave a clipboard target");
+            show_panel_menu(workbench, json!({}), window, cx);
+            workbench.run_context_menu_item(0, 2, false, window, cx);
+            assert_eq!(runs.borrow()[1], ("editor.action.clipboardPasteAction", vec![json!({ "webview": "preview" })]));
+            assert!(workbench.webview_panels.context_menu_panel.is_none());
+            assert!(workbench.run_in_webview("paste", &[json!({ "webview": "preview" })]), "an expired menu argument cannot fall through to the editor");
+        });
+    }
+
+    #[gpui::test]
+    fn webview_menu_dispatch_rejects_a_hidden_disposed_or_reused_panel(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = menu_window(cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.commands.register("port.item", |_, _, _, _| panic!("the original menu target is no longer visible"));
+            for change in ["hidden", "disposed", "reused"] {
+                show_panel_menu(workbench, json!({ "portItem": true, "preventDefaultContextMenuItems": true }), window, cx);
+                let owner = workbench.context_menu.as_ref().unwrap().webview_panel.clone().unwrap();
+                if change == "hidden" {
+                    workbench.reveal_webview_panel("h2", &json!({ "preserveFocus": true }), window, cx);
+                    let (panel, current) = workbench.webview_menu_target(&owner).unwrap();
+                    assert!(panel.retain_context_when_hidden && !panel.covered && owner.matches_document(panel));
+                    assert!(!current, "a retained background tab cannot take the menu's keyboard back");
+                } else {
+                    drop(workbench.handle_webview_request("$disposeWebview", &[json!("h1")], window, cx));
+                    assert!(workbench.webview_panel_mut("h1").is_none());
+                    if change == "reused" {
+                        add_menu_panel(workbench, "h1", window, cx);
+                        assert!(!workbench.webview_menu_target(&owner).unwrap().1);
+                    }
+                }
+                workbench.run_context_menu_item(0, 0, false, window, cx);
+                assert!(workbench.context_menu.is_none() && workbench.webview_panels.context_menu_panel.is_none());
+                assert!(workbench.workspace_storage.lock().unwrap().get("test.webviewMenu").is_none());
+                match change {
+                    "hidden" => workbench.reveal_webview_panel("h1", &json!({ "preserveFocus": true }), window, cx),
+                    "disposed" => add_menu_panel(workbench, "h1", window, cx),
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn a_layout_change_can_hide_a_webview_menu_target_before_the_next_render(cx: &mut gpui::TestAppContext) {
+        use super::super::{editor_groups::MAIN_PART, layout::Part, modal_editor_group::APPEARANCE_EDITOR_PATH};
+        for change in ["maximized sibling", "hidden editor part", "modal editor"] {
+            let (workbench, cx) = menu_window(cx);
+            workbench.update_in(cx, |workbench, window, cx| {
+                let (group, _) = workbench.webview_editor_group("h1").unwrap();
+                assert_ne!(workbench.editors.id, group, "the text editor is active beside the panel");
+                workbench.commands.register("port.item", |_, _, _, _| panic!("the panel is no longer visible"));
+                #[cfg(target_os = "windows")]
+                let keyboard = install_focused_menu_page(workbench, window);
+                show_panel_menu(workbench, json!({ "portItem": true, "preventDefaultContextMenuItems": true }), window, cx);
+                workbench.update_webview_panels(window, cx);
+                let owner = workbench.context_menu.as_ref().unwrap().webview_panel.clone().unwrap();
+                assert!(workbench.webview_menu_target(&owner).unwrap().1);
+                match change {
+                    "maximized sibling" => {
+                        drop(workbench.execute_command("workbench.action.toggleMaximizeEditorGroup", Vec::new(), window, cx));
+                        assert!(workbench.editor_groups.part_grid(MAIN_PART).unwrap().is_maximized());
+                    }
+                    "hidden editor part" => workbench.set_part_hidden(Part::Editor, true, cx),
+                    "modal editor" => workbench.open_preferences_editor(APPEARANCE_EDITOR_PATH, window, cx),
+                    _ => unreachable!(),
+                }
+                let (panel, visible) = workbench.webview_menu_target(&owner).unwrap();
+                assert!(owner.matches_document(panel) && panel.shows(workbench.editors.group_active_tab(group).unwrap()));
+                assert!(!visible, "{change} hid the group's active tab");
+                assert!(workbench.context_menu.is_some());
+                workbench.run_context_menu_item(0, 0, false, window, cx);
+                assert!(workbench.context_menu.is_none() && workbench.webview_panels.context_menu_panel.is_none());
+                assert!(workbench.workspace_storage.lock().unwrap().get("test.webviewMenu").is_none());
+                #[cfg(target_os = "windows")]
+                assert!(!keyboard.get(), "{change} must not return focus to the hidden page");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn the_active_modal_webview_can_run_its_menu(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = menu_window(cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            let (group, index) = workbench.webview_editor_group("h1").unwrap();
+            let editor = workbench.with_group(group, |workbench| workbench.editors.take_editor(index));
+            workbench.enter_modal_group(window, cx);
+            workbench.insert_moved_editor(editor);
+            workbench.editors_changed(cx);
+            assert!(workbench.modal_group_open());
+            show_panel_menu(workbench, json!({}), window, cx);
+            workbench.run_context_menu_item(0, 2, false, window, cx);
+            assert_eq!(workbench.workspace_storage.lock().unwrap().get("test.webviewMenu"), Some("editor.action.clipboardPasteAction"));
+        });
+    }
+
+    #[gpui::test]
+    fn a_webview_menu_in_an_auxiliary_window_uses_its_own_grid(cx: &mut gpui::TestAppContext) {
+        use super::super::layout::Part;
+        let (workbench, cx) = menu_window(cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            let (group, _) = workbench.webview_editor_group("h1").unwrap();
+            workbench.activate_group(group);
+            drop(workbench.execute_command("workbench.action.moveEditorToNewWindow", Vec::new(), window, cx));
+        });
+        cx.run_until_parked();
+        let auxiliary = workbench.read_with(cx, |workbench, _| {
+            let (group, _) = workbench.webview_editor_group("h1").unwrap();
+            assert!(workbench.webview_in_editor_window("h1"));
+            workbench.group_window(group).unwrap()
+        });
+        auxiliary.update(cx, |_, window, cx| {
+            workbench.update(cx, |workbench, cx| {
+                let (group, _) = workbench.webview_editor_group("h1").unwrap();
+                workbench.activate_group(group);
+                let other = workbench.add_group_beside(workbench.side_by_side_direction());
+                workbench.activate_group(other);
+                show_panel_menu(workbench, json!({}), window, cx);
+                workbench.set_part_hidden(Part::Editor, true, cx);
+                workbench.run_context_menu_item(0, 2, false, window, cx);
+                assert_eq!(workbench.workspace_storage.lock().unwrap().get("test.webviewMenu"), Some("editor.action.clipboardPasteAction"));
+
+                workbench.commands.register("port.item", |_, _, _, _| panic!("hidden in the auxiliary grid"));
+                show_panel_menu(workbench, json!({ "portItem": true, "preventDefaultContextMenuItems": true }), window, cx);
+                drop(workbench.execute_command("workbench.action.toggleMaximizeEditorGroup", Vec::new(), window, cx));
+                workbench.run_context_menu_item(0, 0, false, window, cx);
+                assert!(workbench.context_menu.is_none());
+                assert_eq!(workbench.workspace_storage.lock().unwrap().get("test.webviewMenu"), Some("editor.action.clipboardPasteAction"));
+            });
+        }).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn a_webview_element_gets_focus_back_only_while_its_tab_is_shown(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = menu_window(cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            // TestWindow has no WKWebView. Give its stand-in the element's focus destination.
+            let element = cx.focus_handle();
+            for hidden in [false, true] {
+                window.focus(&element, cx);
+                show_panel_menu(workbench, json!({}), window, cx);
+                let menu = workbench.context_menu.as_mut().unwrap();
+                menu.webview_to_return.clone_from(&menu.webview_panel);
+                if hidden {
+                    workbench.reveal_webview_panel("h2", &json!({ "preserveFocus": true }), window, cx);
+                }
+                workbench.hide_context_menu(window, cx);
+                assert_eq!(element.is_focused(window), !hidden);
+            }
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn webview2_refocusing_the_same_editor_supersedes_a_native_click(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = menu_window(cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            let got_focus = Rc::new(Cell::new(None));
+            let keyboard = Rc::new(Cell::new(false));
+            workbench.webview_panel_mut("h1").unwrap().webview = Some(Webview::for_focus_test("h1", got_focus.clone(), keyboard.clone()));
+            let generation = window.focus_request_generation_reader();
+            for report in [Some("did-focus"), Some("did-context-menu"), None] {
+                window.focus(&workbench.editor_focus, cx);
+                keyboard.set(true);
+                got_focus.set(Some(generation()));
+                let queued = report.map(|channel| page_report(workbench.webview_panel_mut("h1").unwrap(), channel));
+                window.focus(&workbench.editor_focus, cx);
+                assert_ne!(got_focus.get(), Some(generation()), "the handle stayed focused but GPUI requested it again");
+                if let Some(event) = queued {
+                    workbench.handle_webview_event(event, window, cx);
+                }
+                assert!(workbench.editor_focus.is_focused(window), "{report:?} must not blur the editor");
+                assert!(workbench.context_menu.is_none() && !workbench.webview_panel_mut("h1").unwrap().focused);
+                workbench.update_webview_panels(window, cx);
+                assert!(workbench.editor_focus.is_focused(window) && !keyboard.get());
+                assert_eq!(got_focus.get(), None);
+            }
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn webview2_reports_require_the_current_host_and_keyboard_before_and_after_render(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = menu_window(cx);
+        let keyboard = Rc::new(Cell::new(false));
+        workbench.update_in(cx, |workbench, window, cx| {
+            let panel = workbench.webview_panel_mut("h1").unwrap();
+            panel.webview = Some(Webview::for_focus_test("h1", Default::default(), Default::default()));
+            let old = ["did-focus", "did-context-menu"].map(|channel| page_report(panel, channel));
+            let got_focus = Rc::new(Cell::new(Some(window.focus_request_generation())));
+            panel.webview = Some(Webview::for_focus_test("h1", got_focus.clone(), keyboard.clone()));
+            let current = ["did-focus", "did-context-menu"].map(|channel| page_report(panel, channel));
+            for (owns_keyboard, events) in [(true, old), (false, current)] {
+                keyboard.set(owns_keyboard);
+                for event in events {
+                    workbench.handle_webview_event(event, window, cx);
+                    assert!(workbench.context_menu.is_none() && !workbench.webview_panel_mut("h1").unwrap().focused);
+                    assert!(workbench.editor_focus.is_focused(window));
+                }
+            }
+            keyboard.set(true);
+            let event = page_report(workbench.webview_panel_mut("h1").unwrap(), "did-focus");
+            workbench.update_webview_panels(window, cx);
+            assert!(window.focused(cx).is_none() && got_focus.get().is_none());
+            workbench.handle_webview_event(event, window, cx);
+            assert!(workbench.webview_panel_mut("h1").unwrap().focused);
+            show_panel_menu(workbench, json!({}), window, cx);
+            assert!(workbench.context_menu.as_ref().unwrap().focus_to_return.is_none());
+        });
+        cx.update(|window, cx| drop(window.draw(cx)));
+        workbench.update_in(cx, |workbench, window, cx| {
+            assert!(!keyboard.get(), "the menu takes the keyboard until dismissal");
+            workbench.hide_context_menu(window, cx);
+            assert!(keyboard.get() && window.focused(cx).is_none(), "dismissal restores the original native owner");
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn webview2_menu_cannot_dispatch_or_return_focus_to_a_stale_page(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = menu_window(cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.commands.register("editor.action.clipboardPasteAction", |_, _, _, _| panic!("stale Paste was dispatched"));
+            for change in ["refreshed", "replaced", "released", "hidden"] {
+                window.focus(&workbench.editor_focus, cx);
+                let keyboard = Rc::new(Cell::new(true));
+                let got_focus = Rc::new(Cell::new(Some(window.focus_request_generation())));
+                workbench.webview_panel_mut("h1").unwrap().webview = Some(Webview::for_focus_test("h1", got_focus, keyboard.clone()));
+                show_panel_menu(workbench, json!({}), window, cx);
+                assert!(workbench.context_menu.as_ref().unwrap().focus_to_return.is_none(), "a current right click precedes the focus poll");
+                workbench.update_webview_panels(window, cx);
+                assert!(!keyboard.get());
+                let panel = workbench.webview_panel_mut("h1").unwrap();
+                match change {
+                    "refreshed" => panel.update_content(),
+                    "replaced" => panel.webview = Some(Webview::for_focus_test("h1", Default::default(), keyboard.clone())),
+                    "released" => panel.webview = None,
+                    "hidden" => workbench.reveal_webview_panel("h2", &json!({ "preserveFocus": true }), window, cx),
+                    _ => unreachable!(),
+                }
+                workbench.run_context_menu_item(0, 2, false, window, cx);
+                assert!(workbench.context_menu.is_none() && workbench.webview_panels.context_menu_panel.is_none());
+                assert!(!keyboard.get(), "{change} page must not receive the keyboard");
+                assert!(workbench.workspace_storage.lock().unwrap().get("test.webviewMenu").is_none());
+            }
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn webview2_keeps_keyboard_through_render_before_did_focus(cx: &mut gpui::TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        let got_focus = Rc::new(Cell::new(None));
+        let keyboard = Rc::new(Cell::new(false));
+        workbench.update_in(cx, |workbench, window, cx| {
+            let init = json!({ "title": "Preview", "panelOptions": {}, "webviewOptions": {} });
+            drop(workbench.handle_webview_request("$createWebviewPanel", &[json!({ "id": "ext" }), json!("h1"), json!("preview"), init, json!({ "viewColumn": 0, "preserveFocus": true })], window, cx));
+            window.focus(&workbench.editor_focus, cx);
+            assert!(workbench.editor_focus.is_focused(window));
+            workbench.webview_panel_mut("h1").unwrap().webview = Some(Webview::for_focus_test("h1", got_focus.clone(), keyboard.clone()));
+            keyboard.set(true);
+            got_focus.set(Some(window.focus_request_generation()));
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            drop(window.draw(cx));
+            assert!(window.focused(cx).is_none());
+            assert!(keyboard.get(), "the render must not release WebView2's keyboard");
+            assert_eq!(got_focus.get(), None);
+        });
+
+        workbench.update_in(cx, |workbench, window, cx| {
+            window.focus(&workbench.editor_focus, cx);
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            drop(window.draw(cx));
+            assert!(workbench.read(cx).editor_focus.is_focused(window));
+            assert!(!keyboard.get(), "refocusing the editor releases WebView2's keyboard");
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn webview2_pending_got_focus_yields_to_newer_editor_focus(cx: &mut gpui::TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        let got_focus = Rc::new(Cell::new(None));
+        let keyboard = Rc::new(Cell::new(false));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_untitled(None, window, cx);
+            let init = json!({ "title": "Preview", "panelOptions": {}, "webviewOptions": {} });
+            drop(workbench.handle_webview_request("$createWebviewPanel", &[json!({ "id": "ext" }), json!("h1"), json!("preview"), init, json!({ "viewColumn": SIDE_GROUP, "preserveFocus": true })], window, cx));
+            workbench.webview_panel_mut("h1").unwrap().webview = Some(Webview::for_focus_test("h1", got_focus.clone(), keyboard.clone()));
+            window.blur(cx);
+            let focus_request_generation = window.focus_request_generation_reader();
+            keyboard.set(true);
+            got_focus.set(Some(focus_request_generation()));
+            window.focus(&workbench.editor_focus, cx);
+            assert!(workbench.editor_focus.is_focused(window));
+            assert!(keyboard.get(), "the programmatic focus request leaves Win32 focus in WebView2 until render");
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            drop(window.draw(cx));
+            let workbench = workbench.read(cx);
+            let panel = workbench.webview_panels.panels.iter().find(|panel| panel.handle == "h1").unwrap();
+            assert!(panel.webview.is_some() && !panel.covered, "the webview remains visible beside the text editor");
+            assert!(workbench.editor_focus.is_focused(window));
+            assert!(!keyboard.get(), "the render releases WebView2's keyboard");
+            assert_eq!(got_focus.get(), None);
+        });
     }
 
     /// webviewElement.ts `did-context-menu`: `MenuId.WebviewContext` in the press's `data-vscode-context` keys and
@@ -1641,13 +2448,11 @@ mod tests {
             // Dismissal returns the keyboard only to the document that opened the menu.
             let menu = workbench.context_menu.as_ref().unwrap();
             let owner = menu.webview_panel.clone().or_else(|| menu.webview_to_return.clone()).unwrap();
-            assert!(workbench.webview_menu_target(&owner, true).unwrap().1, "an ordinary dismissal keeps its focus return");
+            assert!(workbench.webview_menu_target(&owner).unwrap().1, "an ordinary dismissal keeps its focus return");
             workbench.webview_panel_mut("h1").unwrap().update_content();
-            for return_focus in [true, false] {
-                let (panel, restore) = workbench.webview_menu_target(&owner, return_focus).expect("a refresh still needs host cleanup");
-                assert_eq!(panel.handle, "h1");
-                assert!(!restore, "the replacement document must not take focus");
-            }
+            let (panel, current) = workbench.webview_menu_target(&owner).expect("a refresh still needs host cleanup");
+            assert_eq!(panel.handle, "h1");
+            assert!(!current, "the replacement document must not take focus");
         });
         #[cfg(target_os = "windows")]
         workbench.update_in(cx, |workbench, window, cx| {
@@ -1671,9 +2476,14 @@ mod tests {
             let data = json!({ "context": { "preventDefaultContextMenuItems": true } });
             workbench.handle_webview_event(WebviewEvent { page_source: None, id: "h2".into(), channel: "did-context-menu".into(), data, read: None }, window, cx);
             assert_eq!(workbench.context_menu.as_ref().unwrap().webview_panel.as_ref().unwrap().handle, "h1");
-            assert_eq!(workbench.webview_panels.context_menu_panel.as_deref(), Some("h1"));
+            assert!(workbench.webview_panels.context_menu_panel.is_none(), "only a running action has a command target");
             workbench.handle_webview_event(WebviewEvent { page_source: None, id: "h1".into(), channel: "did-focus".into(), data: Value::Null, read: None }, window, cx);
             assert!(workbench.context_menu.is_some() && window.focused(cx).is_some(), "the right click's late did-focus leaves the focus in the menu");
+            // Its own menu must receive a press even beside the webview. WebView2 disables
+            // the child window for input while other native views hide under the menu.
+            workbench.context_menu.as_mut().unwrap().levels[0].origin = gpui::point(gpui::px(-1000.), gpui::px(0.));
+            workbench.update_webview_panels(window, cx);
+            assert_eq!(workbench.webview_panel_mut("h1").unwrap().covered, cfg!(target_os = "macos"));
             #[cfg(target_os = "windows")]
             {
                 assert!(workbench.context_menu_key(&gpui::Keystroke::parse("escape").unwrap(), window, cx));
@@ -1691,6 +2501,17 @@ mod tests {
                 workbench.hide_context_menu(window, cx);
             });
         }
+        // Another menu later: a press in the webview it leaves visible takes the focus from it, which closes it.
+        workbench.update_in(cx, |workbench, window, cx| {
+            window.activate_window();
+            workbench.hide_context_menu(window, cx);
+            workbench.show_context_menu(MenuId::WebviewContext, &Default::default(), Bounds::default(), Vec::new(), window, cx);
+        });
+        cx.run_until_parked();
+        assert!(workbench.read_with(cx, |workbench, _| workbench.context_menu.is_some() && workbench.webview_panels.context_menu_panel.is_none()));
+        workbench.update_in(cx, |workbench, window, cx| workbench.handle_webview_event(WebviewEvent { page_source: None, id: "h1".into(), channel: "did-focus".into(), data: Value::Null, read: None }, window, cx));
+        cx.run_until_parked();
+        assert!(workbench.read_with(cx, |workbench, _| workbench.context_menu.is_none()), "the menu closes");
     }
 
     #[gpui::test]

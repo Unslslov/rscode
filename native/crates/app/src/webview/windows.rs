@@ -62,14 +62,18 @@ fn runtime_installed() -> bool {
 }
 
 /// The child window a WebView2 controller fills, and the controller once WebView2 made it.
+#[derive(Default)]
 pub struct Host {
     hwnd: HWND,
+    /// WebView2 gained focus since the last panel update, before the page's focus poll.
+    got_focus: Rc<Cell<Option<u64>>>,
+    /// Another panel in this window has since requested the keyboard.
+    superseded_by: RefCell<Option<std::rc::Weak<Host>>>,
     controller: RefCell<Option<ICoreWebView2Controller>>,
     webview: RefCell<Option<ICoreWebView2>>,
     /// The frame last set, in the parent's physical pixels.
     frame: Cell<Option<RECT>>,
     menu_clip: MenuClip,
-    pub(crate) handoff: FocusHandoff,
     /// Visibility requested by layout, independent of temporary menu clipping failures.
     placed: Cell<bool>,
     /// The webview was dropped: a controller arriving later is closed at once.
@@ -78,7 +82,7 @@ pub struct Host {
 
 impl Host {
     fn new(parent: HWND) -> Self {
-        Self { hwnd: child_window(parent), controller: RefCell::default(), webview: RefCell::default(), frame: Cell::default(), menu_clip: MenuClip::default(), handoff: FocusHandoff::default(), placed: Cell::default(), closed: Cell::default() }
+        Self { hwnd: child_window(parent), ..Self::default() }
     }
 
     fn move_to(&self, frame: RECT) {
@@ -101,6 +105,10 @@ impl Host {
 
     /// Moving an editor between GPUI windows can leave its child HWND in the original window.
     pub(crate) fn belongs_to(&self, window: &Window) -> bool {
+        #[cfg(test)]
+        if self.hwnd.is_invalid() {
+            return true;
+        }
         self.parent_window() == Some(gpui_hwnd(window))
     }
 
@@ -112,6 +120,10 @@ impl Host {
     /// WebView2 floats above GPUI. Let GPUI draw only through the menu rectangles and receive
     /// outside clicks to dismiss the menu, leaving the rest of each panel visible.
     pub(crate) fn clip_menus(&self, window: &Window, menus: &[Bounds<Pixels>]) {
+        #[cfg(test)]
+        if self.hwnd.is_invalid() {
+            return;
+        }
         if menus.is_empty() && !self.menu_clip.blocked.get() && self.menu_clip.region.borrow().is_none() {
             return;
         }
@@ -155,7 +167,7 @@ impl Host {
         }
         let blocked = self.menu_clip.blocked.get();
         self.menu_clip.cancel_focus();
-        self.menu_clip.pending_focus.set(blocked.then_some(previous));
+        self.menu_clip.pending_focus.set(blocked.then_some((previous, window.focus_request_generation())));
         self.menu_clip.menu_return.set(blocked && menu_return);
         !blocked
     }
@@ -163,18 +175,25 @@ impl Host {
     pub(crate) fn cancel_pending_focus_for(&self, target: &View) {
         if self.parent_window().is_some_and(|parent| Some(parent) == target.parent_window()) {
             self.menu_clip.cancel_focus();
-            self.handoff.superseded_by.replace((self.hwnd != target.hwnd).then(|| Rc::downgrade(target)));
+            self.superseded_by.replace((self.hwnd != target.hwnd).then(|| Rc::downgrade(target)));
         }
     }
 
     // A sibling can lose and regain the same HWND before the next page poll. Cancel
     // its superseding request on the native transition, before a retry paint can steal focus.
-    fn got_focus(&self) {
-        if let Some(target) = self.handoff.superseded_by.take().and_then(|host| host.upgrade())
+    fn got_focus(&self, generation: u64) {
+        self.got_focus.set(Some(generation));
+        if let Some(target) = self.superseded_by.take().and_then(|host| host.upgrade())
             && !target.closed.get() && self.parent_window().is_some_and(|parent| Some(parent) == target.parent_window())
         {
             target.menu_clip.cancel_focus();
         }
+    }
+
+    /// A page report can arrive before render consumes GotFocus or after it blurred GPUI.
+    /// Even a request for the already focused GPUI handle supersedes an earlier native click.
+    pub(crate) fn accepts_report(&self, has_keyboard: bool, gpui_focused: bool, generation: u64) -> bool {
+        has_keyboard && self.superseded_by.borrow().is_none() && self.got_focus.get().map_or(!gpui_focused, |native| native == generation)
     }
 
     /// Clear the menu clip even when dismissal returns focus to GPUI.
@@ -201,7 +220,7 @@ impl Host {
         // SAFETY: GetFocus queries the calling thread only.
         let current = unsafe { GetFocus() };
         let eligible = !self.closed.get() && self.placed.get() && window.is_window_active()
-            && window.focused(cx).is_none() && self.belongs_to(window) && self.menu_clip.focus_unchanged(current, gpui_hwnd(window));
+            && window.focused(cx).is_none() && self.belongs_to(window) && self.menu_clip.focus_unchanged(current, gpui_hwnd(window), window.focus_request_generation());
         self.menu_clip.restore_focus(eligible, || self.move_focus());
     }
 
@@ -256,6 +275,8 @@ fn fit(controller: &ICoreWebView2Controller, frame: RECT) {
 
 pub(super) struct Native {
     host: Rc<Host>,
+    #[cfg(test)]
+    test_keyboard: Option<Rc<Cell<bool>>>,
     /// GPUI's window, which gets the keyboard back.
     parent: HWND,
 }
@@ -264,8 +285,26 @@ impl Native {
     pub(super) fn new(window: &Window, resources: Rc<Resources>, url: String) -> Self {
         let parent = gpui_hwnd(window);
         let host = Rc::new(Host::new(parent));
-        create(host.clone(), resources, url);
-        Native { host, parent }
+        create(host.clone(), resources, url, window.focus_request_generation_reader());
+        Native {
+            host,
+            parent,
+            #[cfg(test)]
+            test_keyboard: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_focus_test(got_focus: Rc<Cell<Option<u64>>>, keyboard: Rc<Cell<bool>>) -> Self {
+        Self { host: Rc::new(Host { got_focus, ..Host::default() }), parent: HWND::default(), test_keyboard: Some(keyboard) }
+    }
+
+    pub(super) fn take_native_focus(&self, window: &Window) -> bool {
+        self.host.got_focus.take() == Some(window.focus_request_generation()) && self.host.superseded_by.borrow().is_none()
+    }
+
+    pub(super) fn menu_blocks_input(&self) -> bool {
+        self.host.menu_clip.blocked.get()
     }
 
     pub(super) fn view(&self) -> View {
@@ -279,6 +318,11 @@ impl Native {
 
     /// Gives the WebView2 the keyboard, as a click into it does.
     pub(super) fn take_keyboard(&self) {
+        #[cfg(test)]
+        if let Some(keyboard) = &self.test_keyboard {
+            keyboard.set(true);
+            return;
+        }
         if self.has_keyboard() {
             return;
         }
@@ -288,6 +332,12 @@ impl Native {
     /// Gives the keyboard back to GPUI's window.
     pub(super) fn release_keyboard(&self) {
         self.host.menu_clip.cancel_focus();
+        self.host.got_focus.set(None);
+        #[cfg(test)]
+        if let Some(keyboard) = &self.test_keyboard {
+            keyboard.set(false);
+            return;
+        }
         if self.has_keyboard() {
             // SAFETY: GPUI's window, alive while its webviews are.
             let _ = unsafe { SetFocus(Some(self.parent)) };
@@ -296,6 +346,10 @@ impl Native {
 
     /// Whether the host window or a window inside it, WebView2's, has the keyboard.
     pub(super) fn has_keyboard(&self) -> bool {
+        #[cfg(test)]
+        if let Some(keyboard) = &self.test_keyboard {
+            return keyboard.get();
+        }
         // SAFETY: plain window queries.
         unsafe {
             let focused = GetFocus();
@@ -325,6 +379,10 @@ impl Drop for Native {
     fn drop(&mut self) {
         self.release_keyboard();
         self.host.closed.set(true);
+        #[cfg(test)]
+        if self.test_keyboard.is_some() {
+            return;
+        }
         self.host.webview.take();
         if let Some(controller) = self.host.controller.take() {
             // SAFETY: the controller is this webview's; Close releases its handlers and browser process share.
@@ -336,7 +394,7 @@ impl Drop for Native {
 }
 
 /// Makes the environment, then the controller in `host`, then loads `url` once the bridge script is in place.
-fn create(host: Rc<Host>, resources: Rc<Resources>, url: String) {
+fn create(host: Rc<Host>, resources: Rc<Resources>, url: String, focus_request_generation: impl Fn() -> u64 + 'static) {
     let folder = data_folder();
     let created = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, environment| {
         result.inspect_err(|error| eprintln!("[webview] WebView2: {error}"))?;
@@ -349,7 +407,7 @@ fn create(host: Rc<Host>, resources: Rc<Resources>, url: String) {
         let made = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller| {
             result.inspect_err(|error| eprintln!("[webview] WebView2: {error}"))?;
             let controller = controller.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
-            attach(&host, &controller_environment, controller, resources, url).inspect_err(|error| eprintln!("[webview] WebView2: {error}"))
+            attach(&host, &controller_environment, controller, resources, url, focus_request_generation).inspect_err(|error| eprintln!("[webview] WebView2: {error}"))
         }));
         // SAFETY: the host window is alive: `closed` is not set.
         unsafe { environment.CreateCoreWebView2Controller(hwnd, &made) }.inspect_err(|error| eprintln!("[webview] WebView2: {error}"))
@@ -382,7 +440,7 @@ fn data_folder() -> HSTRING {
     }
 }
 
-fn attach(host: &Rc<Host>, environment: &ICoreWebView2Environment, controller: ICoreWebView2Controller, resources: Rc<Resources>, url: String) -> windows::core::Result<()> {
+fn attach(host: &Rc<Host>, environment: &ICoreWebView2Environment, controller: ICoreWebView2Controller, resources: Rc<Resources>, url: String, focus_request_generation: impl Fn() -> u64 + 'static) -> windows::core::Result<()> {
     // SAFETY: WebView2 calls on GPUI's main thread, the thread of every object here.
     unsafe {
         if host.closed.get() {
@@ -405,13 +463,13 @@ fn attach(host: &Rc<Host>, environment: &ICoreWebView2Environment, controller: I
             }
         }
         let mut token = 0;
-        // A focus transition in the controller is newer than an earlier panel request.
-        // The host page polls focus, so its delayed message alone cannot prove this.
+        // Record the GPUI request generation and cancel an older sibling request on the
+        // native transition. The host page polls focus, so its message can arrive later.
         let focus_host = Rc::downgrade(host);
         controller.add_GotFocus(
             &FocusChangedEventHandler::create(Box::new(move |_, _| {
                 if let Some(host) = focus_host.upgrade() {
-                    host.got_focus();
+                    host.got_focus(focus_request_generation());
                 }
                 Ok(())
             })),
@@ -545,6 +603,10 @@ fn respond(environment: &ICoreWebView2Environment, args: &ICoreWebView2WebResour
 
 /// Shows `view` over `bounds`, in GPUI window coordinates.
 pub fn place(view: &View, window: &Window, bounds: Bounds<Pixels>, _cx: &mut gpui::App) {
+    #[cfg(test)]
+    if view.hwnd.is_invalid() {
+        return;
+    }
     view.move_to(physical(window, bounds));
     view.set_visible(true);
 }
@@ -609,37 +671,6 @@ impl ClipView {
     }
 }
 
-/// GPUI does not see a click inside WebView2's child HWND. Until the page reports
-/// did-focus, the previous GPUI handle can therefore still appear focused.
-#[derive(Default)]
-pub(crate) struct FocusHandoff {
-    gpui: RefCell<Option<gpui::WeakFocusHandle>>,
-    superseded_by: RefCell<Option<std::rc::Weak<Host>>>,
-}
-
-impl FocusHandoff {
-    pub(crate) fn accepts_report(&self, has_keyboard: bool, focus: Option<&gpui::FocusHandle>) -> bool {
-        if !has_keyboard || self.superseded_by.borrow().is_some() || focus.is_some_and(|focus| self.gpui.borrow().as_ref().is_none_or(|handle| handle != focus)) {
-            return false;
-        }
-        self.gpui.take();
-        true
-    }
-
-    pub(crate) fn release_on_render(&self, focus: Option<&gpui::FocusHandle>, menu_open: bool) -> bool {
-        let mut previous = self.gpui.borrow_mut();
-        let Some(focus) = focus else {
-            *previous = None;
-            return false;
-        };
-        if previous.as_ref().is_some_and(|handle| handle == focus) {
-            return menu_open;
-        }
-        *previous = Some(focus.downgrade());
-        true
-    }
-}
-
 /// Input follows the menu even when Windows rejects a region change. Cache only the region
 /// Windows accepted so a later paint can retry, including after dismissal.
 #[derive(Default)]
@@ -648,8 +679,8 @@ struct MenuClip {
     hidden: Cell<bool>,
     failures: Cell<u8>,
     failed_clear: Cell<bool>,
-    /// Owned by this native host only. A replacement starts without a focus request.
-    pending_focus: Cell<Option<HWND>>,
+    /// The native keyboard owner and GPUI request generation when the clear failed.
+    pending_focus: Cell<Option<(HWND, u64)>>,
     /// The pending focus is the menu's return rather than an explicit panel focus request.
     menu_return: Cell<bool>,
     delayed_retry: Cell<bool>,
@@ -657,8 +688,8 @@ struct MenuClip {
 }
 
 impl MenuClip {
-    fn focus_unchanged(&self, current: HWND, parent: HWND) -> bool {
-        current == parent || self.pending_focus.get() == Some(current)
+    fn focus_unchanged(&self, current: HWND, parent: HWND, generation: u64) -> bool {
+        self.pending_focus.get().is_some_and(|(previous, requested)| generation == requested && (current == parent || current == previous))
     }
 
     fn cancel_focus(&self) {
@@ -873,10 +904,12 @@ mod tests {
         let sibling = HWND(std::ptr::without_provenance_mut(1));
         let parent = HWND(std::ptr::without_provenance_mut(2));
         let other = HWND(std::ptr::without_provenance_mut(3));
-        clip.pending_focus.set(Some(sibling));
-        assert!(clip.focus_unchanged(sibling, parent));
-        assert!(clip.focus_unchanged(parent, parent));
-        assert!(!clip.focus_unchanged(other, parent));
+        clip.pending_focus.set(Some((sibling, 4)));
+        assert!(clip.focus_unchanged(sibling, parent, 4));
+        assert!(clip.focus_unchanged(parent, parent, 4));
+        assert!(!clip.focus_unchanged(other, parent, 4));
+        assert!(!clip.focus_unchanged(sibling, parent, 5), "a newer GPUI request wins even before Win32 focus moves");
+        assert!(!clip.focus_unchanged(parent, parent, 5));
     }
 
     #[test]
@@ -893,30 +926,31 @@ mod tests {
                 a.update(false, frame, std::iter::empty(), |_| {}, |_| false);
             }
             let sibling = b.hwnd;
-            a.pending_focus.set(a.blocked.get().then_some(sibling));
-            assert!(!b.handoff.accepts_report(true, None), "an earlier poll cannot cancel the request");
+            a.pending_focus.set(a.blocked.get().then_some((sibling, 4)));
+            assert!(!b.accepts_report(true, false, 4), "an earlier poll cannot cancel the request");
             if new_click {
-                b.got_focus();
+                b.got_focus(4);
+                assert!(b.accepts_report(true, true, 4));
                 // Recovery can run before the next did-focus message.
                 assert!(a.pending_focus.get().is_none());
             }
             a.update(false, frame, std::iter::empty(), |_| {}, |_| true);
-            assert_eq!(a.take_pending_focus(a.focus_unchanged(sibling, HWND::default())), !new_click);
+            assert_eq!(a.take_pending_focus(a.focus_unchanged(sibling, HWND::default(), 4)), !new_click);
         }
     }
 
-    #[gpui::test]
-    fn a_native_click_keeps_the_keyboard_until_the_focus_poll(cx: &mut gpui::TestAppContext) {
-        let (editor, other) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
-        let handoff = FocusHandoff::default();
-        assert!(handoff.release_on_render(Some(&editor), false));
-        assert!(!handoff.release_on_render(Some(&editor), false));
-        assert!(!handoff.release_on_render(Some(&editor), false));
-        assert!(!handoff.accepts_report(true, Some(&other)), "the user focused a different GPUI element");
-        assert!(handoff.accepts_report(true, Some(&editor)));
-        assert!(!handoff.accepts_report(false, None));
-        assert!(handoff.release_on_render(Some(&other), false), "a new GPUI target wins");
-        assert!(handoff.release_on_render(Some(&other), true), "a menu keeps the keyboard");
+    #[test]
+    fn a_native_click_keeps_the_keyboard_until_the_focus_poll() {
+        let host = Host::default();
+        host.got_focus(7);
+        assert!(host.accepts_report(true, true, 7));
+        assert!(!host.accepts_report(false, true, 7), "another native child has the keyboard");
+        assert!(!host.accepts_report(true, true, 8), "a later GPUI request wins");
+        assert!(!host.accepts_report(true, false, 8), "blurring GPUI cannot revive an earlier request");
+        assert_eq!(host.got_focus.take(), Some(7));
+        assert!(host.accepts_report(true, false, 7), "render already consumed GotFocus and blurred GPUI");
+        assert!(!host.accepts_report(true, true, 8));
+        assert!(!host.accepts_report(false, false, 7));
     }
 
     #[test]
@@ -924,7 +958,7 @@ mod tests {
         let clip = MenuClip::default();
         clip.blocked.set(true);
         // The menu's return: the refreshed document must not receive it after recovery.
-        clip.pending_focus.set(Some(HWND::default()));
+        clip.pending_focus.set(Some((HWND::default(), 1)));
         clip.menu_return.set(true);
         clip.document_replaced();
         clip.blocked.set(false);
@@ -932,7 +966,7 @@ mod tests {
 
         // An explicit request to focus the panel survives.
         clip.blocked.set(true);
-        clip.pending_focus.set(Some(HWND::default()));
+        clip.pending_focus.set(Some((HWND::default(), 1)));
         clip.document_replaced();
         clip.blocked.set(false);
         let restored = Cell::new(false);
@@ -949,13 +983,41 @@ mod tests {
             for _ in 0..2 {
                 clip.update(false, frame, std::iter::empty(), |_| {}, |_| false);
             }
-            clip.pending_focus.set(clip.blocked.get().then_some(HWND::default()));
+            clip.pending_focus.set(clip.blocked.get().then_some((HWND::default(), 1)));
             assert!(!clip.take_pending_focus(eligible));
             clip.update(false, frame, std::iter::empty(), |enabled| assert!(enabled), |_| true);
             assert!(!MenuClip::default().take_pending_focus(true));
             assert_eq!(clip.take_pending_focus(true), eligible);
             assert!(!clip.take_pending_focus(true));
         }
+    }
+
+    #[test]
+    fn a_failed_menu_clear_prevents_paste_from_focusing_or_editing_the_child() {
+        let keyboard = Rc::new(Cell::new(false));
+        let mut page = Webview::for_focus_test("h1", Default::default(), keyboard.clone());
+        // Capture posted scripts without a controller.
+        page.pending = Some(Vec::new());
+        let host = page.view();
+        let clip = &host.menu_clip;
+        let frame = RECT { right: 100, bottom: 200, ..RECT::default() };
+        clip.update(true, frame, [frame].into_iter(), |_| {}, |_| true);
+        for _ in 0..2 {
+            clip.update(false, frame, std::iter::empty(), |_| {}, |_| false);
+        }
+        clip.pending_focus.set(clip.blocked.get().then_some((HWND::default(), 1)));
+        clip.menu_return.set(clip.blocked.get());
+        assert!(clip.hidden.get() && clip.blocked.get());
+        page.edit_from_menu("paste");
+        assert!(!keyboard.get() && page.pending.as_ref().unwrap().is_empty());
+        assert!(clip.pending_focus.get().is_some() && clip.menu_return.get(), "the edit leaves focus recovery alone");
+
+        clip.update(false, frame, std::iter::empty(), |enabled| assert!(enabled), |_| true);
+        assert!(clip.take_pending_focus(true));
+        assert!(page.pending.as_ref().unwrap().is_empty(), "recovery must not replay the rejected edit");
+        page.edit_from_menu("paste");
+        assert!(keyboard.get());
+        assert_eq!(page.pending.as_ref().unwrap().len(), 1);
     }
 
     #[test]

@@ -77,6 +77,19 @@ impl MenuCutouts {
     }
 }
 
+/// A menu action can supply extra arguments from the current selection when it runs, including from a submenu.
+#[derive(Clone)]
+pub(super) struct MenuItemArgs {
+    pub(super) values: Vec<Value>,
+    pub(super) expand: Option<fn(&Workbench, &mut Vec<Value>)>,
+}
+
+impl From<Vec<Value>> for MenuItemArgs {
+    fn from(values: Vec<Value>) -> Self {
+        Self { values, expand: None }
+    }
+}
+
 pub struct ContextMenu {
     /// The panel that opened this menu, independent of later requests and command dispatch.
     pub(super) webview_panel: Option<super::webview_panels::WebviewMenuOwner>,
@@ -98,6 +111,7 @@ pub struct ContextMenu {
     mouse_up_enabled: bool,
     /// `menuActionOptions.arg` and `getActionsContext`, passed to the command that runs.
     pub(super) args: Vec<Value>,
+    expand_args: Option<fn(&Workbench, &mut Vec<Value>)>,
     /// The items that run an action of their own instead of their command (an `Action` with a `run`), by item id.
     pub(super) item_runs: HashMap<String, ItemRun>,
     /// A split button's dropdown: the workspace storage key that remembers the command run from it
@@ -121,7 +135,7 @@ pub struct ContextMenu {
     /// None when nothing had focus, as a title bar right-click in a window without editors.
     pub(super) focus_to_return: Option<FocusHandle>,
     /// Keyboard destination only. A replacement menu must not inherit command ownership.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(super) webview_to_return: Option<super::webview_panels::WebviewMenuOwner>,
     /// Counts the menus shown; a new count restarts the open animation.
     pub(super) shown: usize,
@@ -145,6 +159,10 @@ impl Workbench {
     }
 
     pub(super) fn show_context_menu_actions(&mut self, actions: Vec<MenuAction>, context: &crate::contextkey::KeyContext, anchor: Bounds<Pixels>, args: Vec<Value>, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_menu_item_actions(actions, context, anchor, args.into(), window, cx);
+    }
+
+    pub(super) fn show_menu_item_actions(&mut self, actions: Vec<MenuAction>, context: &crate::contextkey::KeyContext, anchor: Bounds<Pixels>, args: MenuItemArgs, window: &mut Window, cx: &mut Context<Self>) {
         self.show_context_menu_aligned(actions, &HashMap::new(), context, anchor, args, LayoutAnchorPosition::Before, window, cx);
     }
 
@@ -152,30 +170,30 @@ impl Workbench {
     /// pin toggles carry their view container's id.
     #[allow(clippy::too_many_arguments, reason = "the menu, its keybindings, context, anchor and arguments")]
     pub(super) fn show_context_menu_with_keybindings(&mut self, actions: Vec<MenuAction>, keybinding_commands: &HashMap<String, String>, context: &crate::contextkey::KeyContext, anchor: Bounds<Pixels>, args: Vec<Value>, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_context_menu_aligned(actions, keybinding_commands, context, anchor, args, LayoutAnchorPosition::Before, window, cx);
+        self.show_context_menu_aligned(actions, keybinding_commands, context, anchor, args.into(), LayoutAnchorPosition::Before, window, cx);
     }
 
     /// A toolbar's dropdown with `AnchorAlignment.RIGHT`: the menu's right edge at the button's.
     pub(super) fn show_dropdown_menu_actions(&mut self, actions: Vec<MenuAction>, context: &crate::contextkey::KeyContext, anchor: Bounds<Pixels>, args: Vec<Value>, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_context_menu_aligned(actions, &HashMap::new(), context, anchor, args, LayoutAnchorPosition::After, window, cx);
+        self.show_context_menu_aligned(actions, &HashMap::new(), context, anchor, args.into(), LayoutAnchorPosition::After, window, cx);
     }
 
     /// `horizontal` is contextview.ts's horizontal anchor position: `Before` aligns the menu's left edge with the
     /// anchor's (`AnchorAlignment.LEFT`), `After` its right edge.
     #[allow(clippy::too_many_arguments, reason = "the menu, its keybindings, context and anchor, and the alignment")]
-    fn show_context_menu_aligned(&mut self, actions: Vec<MenuAction>, keybinding_commands: &HashMap<String, String>, context: &crate::contextkey::KeyContext, anchor: Bounds<Pixels>, args: Vec<Value>, horizontal: LayoutAnchorPosition, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_context_menu_aligned(&mut self, actions: Vec<MenuAction>, keybinding_commands: &HashMap<String, String>, context: &crate::contextkey::KeyContext, anchor: Bounds<Pixels>, args: MenuItemArgs, horizontal: LayoutAnchorPosition, window: &mut Window, cx: &mut Context<Self>) {
         if actions.is_empty() {
             return;
         }
         self.dismiss_replaced_webview_menu();
         let mut keybindings = HashMap::new();
         self.collect_menu_keybindings(&actions, keybinding_commands, context, &mut keybindings);
-        let width = menu_width(&actions, &keybindings, window);
+        let width = menu_width(&actions, &keybindings, false, window);
         let viewport = window.viewport_size();
         let origin = layout2d(Size { width: f32::from(viewport.width), height: f32::from(viewport.height) }, Size { width, height: menu_height(&actions) }, anchor_rect(anchor), LayoutAnchorPosition::Before, horizontal);
         let replaced = self.context_menu.as_ref().filter(|menu| menu.focus.contains_focused(window, cx));
         let focus_to_return = replaced.map_or_else(|| window.focused(cx), |menu| menu.focus_to_return.clone());
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let webview_to_return = replaced.and_then(|menu| menu.webview_to_return.clone());
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -204,7 +222,7 @@ impl Workbench {
             #[cfg(target_os = "windows")]
             cutouts: Default::default(),
             webview_panel: None,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             webview_to_return,
             viewport,
             levels: vec![MenuLevel { actions, origin, width, focused: None, parent: None, scroll: Default::default() }],
@@ -213,7 +231,8 @@ impl Workbench {
             keyboard_navigation: false,
             alt: window.modifiers().alt,
             mouse_up_enabled: false,
-            args,
+            args: args.values,
+            expand_args: args.expand,
             item_runs: HashMap::new(),
             primary_action_storage_key: None,
             remember_primary_action: false,
@@ -309,7 +328,7 @@ impl Workbench {
         }
         let parent = &menu.levels[level];
         let (actions, size) = match &parent.actions[index] {
-            MenuAction::Submenu { actions, .. } => (actions.clone(), Size { width: menu_width(actions, &menu.keybindings, window), height: menu_height(actions) }),
+            MenuAction::Submenu { actions, .. } => (actions.clone(), Size { width: menu_width(actions, &menu.keybindings, false, window), height: menu_height(actions) }),
             _ => return,
         };
         let item_top: f32 = parent.actions[..index].iter().map(row_height).sum();
@@ -382,6 +401,21 @@ impl Workbench {
         root.origin = layout2d_beside(viewport, Size { width: root.width, height: menu_height(&root.actions) }, anchor_rect(anchor));
     }
 
+    /// The boxes the open menu and its submenus draw in: where they were laid out, as wide as the titles they show.
+    pub(super) fn context_menu_bounds(&self, window: &Window) -> Vec<Bounds<Pixels>> {
+        let Some(menu) = &self.context_menu else { return Vec::new() };
+        let bounds = menu.levels.iter().map(|level| {
+            // `width` is the width without alt titles; while Alt shows them the menu's right edge moves.
+            let alt_growth = match menu.alt {
+                true => menu_width(&level.actions, &menu.keybindings, true, window) - menu_width(&level.actions, &menu.keybindings, false, window),
+                false => 0.,
+            };
+            let (top, visible) = panel_extent(level.origin.y.into(), menu_height(&level.actions), window.viewport_size().height.into());
+            Bounds { origin: gpui::point(level.origin.x, px(top)), size: Size { width: px(level.width + alt_growth), height: px(visible) } }
+        });
+        bounds.collect()
+    }
+
     /// `hideContextView`: focus goes back to where it was if the menu still has it.
     pub(super) fn hide_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mut menu) = self.context_menu.take() else { return };
@@ -390,6 +424,13 @@ impl Workbench {
         self.appearance_editor.menu_terminal = None;
         if let Some(owner) = &menu.webview_panel {
             self.webview_context_menu_hidden(owner);
+        }
+        // A macOS native element's GPUI handle survives a content refresh or a retained tab hiding.
+        #[cfg(target_os = "macos")]
+        if let Some(owner) = &menu.webview_to_return
+            && !matches!(self.webview_menu_target(owner), Some((_, true)))
+        {
+            menu.focus_to_return = None;
         }
         // The appearance panel's icon search takes the focus inside the menu.
         #[cfg(target_os = "windows")]
@@ -510,11 +551,23 @@ impl Workbench {
             return self.open_context_submenu(level, index, true, window, cx);
         }
         let MenuAction::Command { id, enabled: true, alt: alt_command, .. } = action else { return };
+        // A menu can outlive the iframe, its native host or the tab showing it. Reject the
+        // action before recording it or dispatching a command that could fall back to the editor.
+        if let Some(owner) = &menu.webview_panel
+            && !matches!(self.webview_menu_target(owner), Some((_, true)))
+        {
+            self.hide_context_menu(window, cx);
+            return;
+        }
+        let owner = menu.webview_panel.clone();
         let id = match alt_command {
             Some((alt_id, _)) if alt => alt_id.clone(),
             _ => id.clone(),
         };
-        let args = menu.args.clone();
+        let mut args = menu.args.clone();
+        if let Some(expand) = menu.expand_args {
+            expand(self, &mut args);
+        }
         let item_run = menu.item_runs.get(&id).cloned();
         if let Some(key) = menu.primary_action_storage_key.as_ref().filter(|_| menu.remember_primary_action) {
             self.workspace_storage.lock().unwrap().set(key, id.clone());
@@ -522,7 +575,7 @@ impl Workbench {
         if menu.add_tab_button.is_some() {
             self.remember_add_tab_entry(&id);
         }
-        // A manage menu's store (and a terminal tab menu's target) reaches the command it runs, and no later one.
+        // A menu's target reaches the command it runs, and no later one.
         let menu_store = self.extensions_viewlet.menu_store.take();
         let menu_terminal = self.appearance_editor.menu_terminal.take();
         self.hide_context_menu(window, cx);
@@ -530,10 +583,10 @@ impl Workbench {
         self.appearance_editor.menu_terminal = menu_terminal;
         let outcome = match item_run {
             Some(run) => {
-                run(self, window, cx);
+                let _ = self.with_webview_menu_target(owner, |workbench| run(workbench, window, cx));
                 None
             }
-            None => Some(self.execute_command(&id, args, window, cx)),
+            None => Some(self.execute_command_with_menu_owner(&id, args, owner, window, cx)),
         };
         self.extensions_viewlet.menu_store = None;
         self.appearance_editor.menu_terminal = None;
@@ -755,17 +808,24 @@ impl Workbench {
 }
 
 /// The widest item's label and keybinding, each with its 2em padding, inside the items' margins and the border.
-/// Alt titles do not count: the menu grows to the right when Alt shows them, as the DOM menu does.
-fn menu_width(actions: &[MenuAction], keybindings: &HashMap<String, String>, window: &Window) -> f32 {
+/// A menu is placed without `alt`: it grows to the right when Alt shows the alt titles, as the DOM menu does. With
+/// `alt`, the width it has then.
+fn menu_width(actions: &[MenuAction], keybindings: &HashMap<String, String>, alt: bool, window: &Window) -> f32 {
     let mut content = MIN_WIDTH;
     for action in actions {
+        // As `context_menu_item` picks what an item shows.
+        let alt_command = match action {
+            MenuAction::Command { alt: Some(command), enabled: true, .. } if alt => Some(command),
+            _ => None,
+        };
         let trailing = match action {
             MenuAction::Separator => continue,
             action if opens_beside(action) => 2. * LABEL_PADDING + SUBMENU_INDICATOR_WIDTH,
-            MenuAction::Command { id, .. } => keybindings.get(id).map_or(0., |label| text_width(label, window)) + 2. * LABEL_PADDING,
+            MenuAction::Command { id, .. } => keybindings.get(alt_command.map_or(id, |(id, _)| id)).map_or(0., |label| text_width(label, window)) + 2. * LABEL_PADDING,
             MenuAction::Submenu { .. } => unreachable!("a submenu opens beside its item"),
         };
         let (MenuAction::Command { title, .. } | MenuAction::Submenu { title, .. }) = action else { continue };
+        let title = alt_command.map_or(title, |(_, title)| title);
         content = content.max(text_width(&mnemonic_menu_label(title), window) + 2. * LABEL_PADDING + trailing + 2. * ITEM_MARGIN);
     }
     content + 2.

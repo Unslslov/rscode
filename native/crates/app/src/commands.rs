@@ -11,6 +11,7 @@ use gpui::{Context, Window};
 use serde_json::{Value, json};
 
 use crate::workbench::Workbench;
+use crate::workbench::webview_panels::WebviewMenuOwner;
 
 /// What a command returns: a value now, or one an extension host sends later. Errors are `SerializedError`s.
 pub enum Outcome {
@@ -123,6 +124,12 @@ impl Workbench {
     /// `CommandService.executeCommand`: runs the command at once when `onCommand:<id>` is done or the host is not up yet,
     /// else waits for that activation first, registered or not, as an extension may override the command (issue #71471).
     pub fn execute_command(&mut self, id: &str, args: Vec<Value>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        self.execute_command_with_menu_owner(id, args, None, window, cx)
+    }
+
+    /// Keep a webview menu's owner with this invocation while `onCommand` activates, without making
+    /// it the target of any other command that runs in the meantime.
+    pub(crate) fn execute_command_with_menu_owner(&mut self, id: &str, args: Vec<Value>, owner: Option<WebviewMenuOwner>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         self.welcome_command_executed(id);
         self.record_terminal_command(id);
         let side = self.leave_side_group_for(id);
@@ -132,12 +139,16 @@ impl Workbench {
         // there would run a key's command after the keys typed behind it.
         let run_now = !self.host.activation_events.contains(&event) || activation.clone().now_or_never().is_some() || !self.host.installed_extensions_registered;
         if let Some(handler) = self.commands.get(id).filter(|_| run_now) {
-            let outcome = self.run_handler(id, &handler, args, window, cx);
+            let outcome = self.run_handler(id, &handler, args, owner, window, cx);
             if let Some(side) = side {
                 self.return_to_side_group(side);
             }
             return outcome;
         }
+        // Snapshot focus after the menu has returned it. Activation can still register an
+        // override, so only the built-in webview edit will act on a change of focus.
+        #[cfg(target_os = "windows")]
+        let owner = owner.map(|owner| (owner, window.focus_request_generation()));
         let (sender, receiver) = oneshot::channel();
         let id = id.to_owned();
         let start = self.extension_host_starts;
@@ -149,7 +160,11 @@ impl Workbench {
             }
             let outcome = workbench.update_in(cx, |workbench, window, cx| match workbench.commands.get(&id) {
                 _ if !workbench.is_current_host(start) => Outcome::error("Canceled"),
-                Some(handler) => workbench.run_handler(&id, &handler, args, window, cx),
+                Some(handler) => {
+                    #[cfg(target_os = "windows")]
+                    let owner = owner.map(|(owner, generation)| workbench.resume_webview_menu(owner, generation, window));
+                    workbench.run_handler(&id, &handler, args, owner, window, cx)
+                }
                 None => Outcome::error(format!("command '{id}' not found")),
             });
             let result = match outcome {
@@ -164,14 +179,21 @@ impl Workbench {
     }
 
     /// Runs a command's handler; the multi-cursor commands then announce the cursors they added.
-    fn run_handler(&mut self, id: &str, handler: &Handler, args: Vec<Value>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+    fn run_handler(&mut self, id: &str, handler: &Handler, args: Vec<Value>, owner: Option<WebviewMenuOwner>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let announced = crate::editor::ANNOUNCES_CURSOR_CHANGE.contains(&id);
         let before = self.editors.active().filter(|_| announced).map(|editor| editor.selections.clone());
-        let outcome = handler(self, args, window, cx);
+        let notifications_before = self.notifications.generation();
+        let Some(outcome) = self.with_webview_menu_target(owner, |workbench| handler(workbench, args, window, cx)) else { return Outcome::done() };
         if let Some(before) = before
             && let Some(message) = self.editors.active().and_then(|editor| editor.cursor_change_announcement(&before))
         {
             self.aria_status(&message);
+        }
+        // A handler that only added a notification (a failed settings write, say) may not notify itself, and
+        // a queued toast or an open center shows it only when the workbench renders: wake it here, for every
+        // command path alike. The generation also moves when a notification replaces another in the center.
+        if self.notifications.generation() != notifications_before {
+            cx.notify();
         }
         outcome
     }

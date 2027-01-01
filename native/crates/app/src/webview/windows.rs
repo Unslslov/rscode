@@ -65,6 +65,9 @@ fn runtime_installed() -> bool {
 #[derive(Default)]
 pub struct Host {
     hwnd: HWND,
+    /// GPUI TestWindow has no HWND. A test can still identify the window that received GotFocus.
+    #[cfg(test)]
+    pub(crate) test_window: Cell<Option<gpui::AnyWindowHandle>>,
     /// WebView2 gained focus since the last panel update, before the page's focus poll.
     got_focus: Rc<Cell<Option<u64>>>,
     /// Another panel in this window has since requested the keyboard.
@@ -107,7 +110,7 @@ impl Host {
     pub(crate) fn belongs_to(&self, window: &Window) -> bool {
         #[cfg(test)]
         if self.hwnd.is_invalid() {
-            return true;
+            return self.test_window.get().is_none_or(|owner| owner == window.window_handle());
         }
         self.parent_window() == Some(gpui_hwnd(window))
     }

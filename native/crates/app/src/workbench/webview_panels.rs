@@ -37,6 +37,22 @@ const VIEW_TYPE_PREFIX: &str = "mainThreadWebview-";
 /// GPUI paints menus over its own views. WebView2 cuts their rectangles out of its child window.
 const HIDE_PANEL_UNDER_MENU: bool = !webview::DRAWN_BY_GPUI && !cfg!(target_os = "windows");
 
+/// A click can focus WebView2 a frame before the host page's 250 ms focus poll.
+/// Only its own GPUI window can consume GotFocus or give the keyboard back.
+fn sync_panel_keyboard(page: &Webview, window: &mut Window, cx: &mut gpui::App, gpui_focused: &mut bool, menu_open: bool) {
+    #[cfg(target_os = "windows")]
+    if !page.view().belongs_to(window) {
+        return;
+    }
+    if page.take_native_focus(window) && *gpui_focused && !menu_open && page.has_keyboard() {
+        window.blur(cx);
+        *gpui_focused = window.focused(cx).is_some();
+    }
+    if *gpui_focused {
+        page.release_keyboard();
+    }
+}
+
 /// A fresh document identity even when a disposed panel's handle is reused before the native view exists.
 fn next_document_generation() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -374,8 +390,17 @@ impl Workbench {
     /// the webviews were made: a macOS element only draws in its own. False while an old frame still holds one of them.
     pub(super) fn claim_webviews(&mut self, shown: &(String, PathBuf, u32), window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut claimed = true;
+        // An auxiliary editor renders here, outside the main window's update_webview_panels.
+        #[cfg(target_os = "windows")]
+        let auxiliary = self.auxiliary_part_of_window(window).is_some();
+        #[cfg(target_os = "windows")]
+        let mut focused = auxiliary && window.focused(cx).is_some();
         for webview in self.webview_panels.panels.iter_mut().filter(|panel| panel.covers(shown)).filter_map(|panel| panel.webview.as_mut()) {
             claimed &= webview.reattach(window, cx);
+            #[cfg(target_os = "windows")]
+            if auxiliary {
+                sync_panel_keyboard(webview, window, cx, &mut focused, self.context_menu.is_some());
+            }
         }
         claimed
     }
@@ -510,14 +535,7 @@ impl Workbench {
                 (Some(webview), true) => {
                     #[cfg(target_os = "macos")]
                     webview.show_page();
-                    // A click can focus WebView2 a frame before the host page's 250 ms focus poll.
-                    if webview.take_native_focus(window) && gpui_focused && self.context_menu.is_none() && webview.has_keyboard() {
-                        window.blur(cx);
-                        gpui_focused = window.focused(cx).is_some();
-                    }
-                    if gpui_focused {
-                        webview.release_keyboard();
-                    }
+                    sync_panel_keyboard(webview, window, cx, &mut gpui_focused, self.context_menu.is_some());
                 }
                 (Some(webview), false) if panel.retain_context_when_hidden => webview.hide(),
                 (Some(_), false) => panel.webview = None,
@@ -1471,14 +1489,18 @@ impl Workbench {
     /// `bounds` omit the groups hidden when another group is maximized (editorPart.ts).
     fn webview_panel_window(&self, panel: &WebviewPanel) -> Option<gpui::AnyWindowHandle> {
         use super::{editor_groups::MAIN_PART, layout::Part};
-        if let Some(modal) = self.modal_active_editor() {
-            return self.auxiliary_windows.main_window.filter(|_| panel.shows(modal));
+        // An editor modal belongs to the main window. An auxiliary editor
+        // still receives focus and context-menu reports in its own grid.
+        let modal = self.modal_active_editor();
+        if modal.is_some_and(|editor| panel.shows(editor)) {
+            return self.auxiliary_windows.main_window;
         }
         if panel.scheme == WEBVIEW_VIEW_SCHEME {
-            return self.auxiliary_windows.main_window.filter(|_| self.tree_views.views.iter().any(|view| view.webview && view.id == panel.view_type && self.tree_view_body_visible(view.id)));
+            return self.auxiliary_windows.main_window.filter(|_| modal.is_none()
+                && self.tree_views.views.iter().any(|view| view.webview && view.id == panel.view_type && self.tree_view_body_visible(view.id)));
         }
         let shows = |group| self.editors.group_active_tab(group).is_some_and(|editor| panel.shows(editor));
-        let main = self.is_part_visible(Part::Editor).then_some(MAIN_PART);
+        let main = (modal.is_none() && self.is_part_visible(Part::Editor)).then_some(MAIN_PART);
         main.into_iter().chain(self.auxiliary_windows.part_ids()).find_map(|part| {
             let group = match self.editor_groups.part_grid(part) {
                 Some(grid) => grid.bounds().into_iter().find_map(|(group, _)| shows(group).then_some(group)),
@@ -2780,14 +2802,12 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn a_webview_menu_in_an_auxiliary_window_uses_its_own_grid(cx: &mut gpui::TestAppContext) {
-        use super::super::layout::Part;
-        let (workbench, cx) = menu_window(cx);
-        workbench.update_in(cx, |workbench, window, cx| {
+    fn move_panel_to_its_own_window(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext) -> (gpui::AnyWindowHandle, gpui::AnyWindowHandle) {
+        let main = workbench.update_in(cx, |workbench, window, cx| {
             let (group, _) = workbench.webview_editor_group("h1").unwrap();
             workbench.activate_group(group);
             drop(workbench.execute_command("workbench.action.moveEditorToNewWindow", Vec::new(), window, cx));
+            window.window_handle()
         });
         cx.run_until_parked();
         let auxiliary = workbench.read_with(cx, |workbench, _| {
@@ -2795,6 +2815,82 @@ mod tests {
             assert!(workbench.webview_in_editor_window("h1"));
             workbench.group_window(group).unwrap()
         });
+        assert_ne!(main, auxiliary);
+        (main, auxiliary)
+    }
+
+    #[gpui::test]
+    fn a_modal_in_the_main_window_does_not_cover_an_auxiliary_panel_menu(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = menu_window(cx);
+        let (main, auxiliary) = move_panel_to_its_own_window(&workbench, cx);
+        main.update(cx, |_, window, cx| {
+            window.activate_window();
+            workbench.update(cx, |workbench, cx| {
+                workbench.window_activated(None, cx);
+                workbench.open_keybindings_editor(None, window, cx);
+                assert!(workbench.modal_group_open());
+                let panel = workbench.webview_panels.panels.iter().find(|panel| panel.handle == "h1").unwrap();
+                assert_eq!(workbench.webview_panel_window(panel), Some(auxiliary));
+            });
+        }).unwrap();
+        auxiliary.update(cx, |_, window, cx| {
+            window.activate_window();
+            workbench.update(cx, |workbench, cx| {
+                assert!(workbench.modal_group_open());
+                show_panel_menu(workbench, json!({}), window, cx);
+                let owner = workbench.context_menu.as_ref().unwrap().webview_panel.as_ref().unwrap();
+                assert_eq!(owner.window, auxiliary);
+                assert!(workbench.webview_menu_target(owner, window).unwrap().1);
+            });
+        }).unwrap();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn a_main_redraw_cannot_consume_an_auxiliary_webview_click(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = menu_window(cx);
+        let (main, auxiliary) = move_panel_to_its_own_window(&workbench, cx);
+        let keyboard = Rc::new(Cell::new(false));
+        let got_focus = Rc::new(Cell::new(None));
+        for refocus in [false, true] {
+            let report = auxiliary.update(cx, |_, window, cx| {
+                workbench.update(cx, |workbench, cx| {
+                    window.focus(&workbench.editor_focus, cx);
+                    let panel = workbench.webview_panel_mut("h1").unwrap();
+                    let page = Webview::for_focus_test("h1", got_focus.clone(), keyboard.clone());
+                    page.view().test_window.set(Some(auxiliary));
+                    panel.webview = Some(page);
+                    keyboard.set(true);
+                    got_focus.set(Some(window.focus_request_generation()));
+                    page_report(panel, "did-focus")
+                })
+            }).unwrap();
+            main.update(cx, |_, window, cx| {
+                workbench.update(cx, |workbench, cx| {
+                    window.focus(&workbench.editor_focus, cx);
+                    workbench.update_webview_panels(window, cx);
+                    assert!(workbench.editor_focus.is_focused(window));
+                    assert!(keyboard.get() && got_focus.get().is_some());
+                });
+            }).unwrap();
+            auxiliary.update(cx, |_, window, cx| {
+                workbench.update(cx, |workbench, cx| {
+                    if refocus {
+                        window.focus(&workbench.editor_focus, cx);
+                    }
+                    workbench.handle_webview_event(report, window, cx);
+                    assert_eq!(keyboard.get(), !refocus);
+                    assert_eq!(workbench.editor_focus.is_focused(window), refocus);
+                });
+            }).unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn a_webview_menu_in_an_auxiliary_window_uses_its_own_grid(cx: &mut gpui::TestAppContext) {
+        use super::super::layout::Part;
+        let (workbench, cx) = menu_window(cx);
+        let (_, auxiliary) = move_panel_to_its_own_window(&workbench, cx);
         auxiliary.update(cx, |_, window, cx| {
             workbench.update(cx, |workbench, cx| {
                 let (group, _) = workbench.webview_editor_group("h1").unwrap();

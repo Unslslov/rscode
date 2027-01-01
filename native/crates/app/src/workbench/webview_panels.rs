@@ -473,13 +473,11 @@ impl Workbench {
     /// views (`webview::DRAWN_BY_GPUI`) the overlays draw over them instead (`over_webviews`), so the webview stays: hiding
     /// it there blanked its area, white in a light theme, for as long as a context menu showed.
     pub(super) fn webview_covered(&self) -> bool {
-        self.webview_covered_beside_menu() || (self.context_menu.is_some() && !webview::DRAWN_BY_GPUI)
+        self.keybindings_editor.open || self.webview_covered_by_overlay(true)
     }
 
-    /// `webview_covered` by anything but the context menu.
-    fn webview_covered_beside_menu(&self) -> bool {
-        let overlay = self.quick_inputs.current().is_some() || !self.dialogs.is_empty();
-        self.keybindings_editor.open || (overlay && !webview::DRAWN_BY_GPUI)
+    fn webview_covered_by_overlay(&self, include_menu: bool) -> bool {
+        !webview::DRAWN_BY_GPUI && (self.quick_inputs.current().is_some() || !self.dialogs.is_empty() || (include_menu && self.context_menu.is_some()))
     }
 
     /// Keep a webview for each visible panel, including the active tab of an unfocused group. Hide or release
@@ -490,10 +488,7 @@ impl Workbench {
         let visible_views = self.visible_webview_views();
         let visible_editors = self.visible_editor_documents();
         // An editor window's menu uses that window's coordinates. WebView2 clips only in the owning window.
-        let covered = match self.auxiliary_windows.active() {
-            Some(_) if HIDE_PANEL_UNDER_MENU => self.webview_covered(),
-            _ => self.webview_covered_beside_menu(),
-        };
+        let covered = self.webview_covered_by_overlay(self.auxiliary_windows.active().is_some() && HIDE_PANEL_UNDER_MENU);
         // shortcut: an overlay without a cutout hides the native webviews it overlaps.
         let boxes: Vec<_> = match self.auxiliary_windows.active() {
             None if !webview::DRAWN_BY_GPUI => {
@@ -503,20 +498,22 @@ impl Workbench {
             }
             _ => Vec::new(),
         };
-        // The boxes are the main window's; a webview in an editor window has that window's coordinates.
-        let elsewhere: HashSet<String> = match boxes.is_empty() {
-            true => HashSet::new(),
-            false => self.webview_panels.panels.iter().map(|panel| &panel.handle).filter(|handle| self.webview_in_editor_window(handle)).cloned().collect(),
+        // The boxes and the modal part cover the main window only. Track indices for this pass so a
+        // main-window redraw cannot hide an auxiliary panel or clear its keyboard during a menu callback.
+        let modal = self.modal_active_editor().map(|editor| (editor.document().scheme.clone(), editor.document().path.clone(), editor.model_id));
+        let main_overlay = !boxes.is_empty() || self.keybindings_editor.open || modal.is_some();
+        let elsewhere: HashSet<usize> = if main_overlay && self.auxiliary_windows.part_ids().next().is_some() {
+            self.webview_panels.panels.iter().enumerate().filter_map(|(i, panel)| self.webview_in_editor_window(panel).then_some(i)).collect()
+        } else {
+            HashSet::new()
         };
         // The webview whose menu this is hides under it even where the menu is not over it: the right click's `did-focus`
         // comes late and is ignored, so a press in it reaches the menu's block, which closes the menu.
         let its_menu = self.context_menu.as_ref().and_then(|menu| menu.webview_panel.as_ref()).filter(|_| HIDE_PANEL_UNDER_MENU);
-        // The modal part covers the grid's webviews.
-        let modal = self.modal_active_editor().map(|editor| (editor.document().scheme.clone(), editor.document().path.clone(), editor.model_id));
         let mut gpui_focused = window.focused(cx).is_some();
         let mut created = Vec::new();
         let mut revived = Vec::new();
-        for panel in &mut self.webview_panels.panels {
+        for (index, panel) in self.webview_panels.panels.iter_mut().enumerate() {
             let shown = match panel.scheme == WEBVIEW_VIEW_SCHEME {
                 true => visible_views.contains(&panel.path),
                 false => visible_editors.iter().any(|visible| panel.covers(visible)),
@@ -528,8 +525,9 @@ impl Workbench {
                 revived.push(panel.handle.clone());
             }
             // GPUI draws what it paints later over an element's view (macOS): only a native view placed over GPUI hides.
-            let under_box = !elsewhere.contains(&panel.handle) && boxes.iter().any(|over| over.intersects(&panel.bounds.get()));
-            panel.covered = !panel.has_element() && (covered || under_box || its_menu.is_some_and(|owner| owner.handle == panel.handle) || modal.as_ref().is_some_and(|modal| !panel.covers(modal)));
+            let under_main = main_overlay && !elsewhere.contains(&index) && (self.keybindings_editor.open
+                || modal.as_ref().is_some_and(|modal| !panel.covers(modal)) || boxes.iter().any(|over| over.intersects(&panel.bounds.get())));
+            panel.covered = !panel.has_element() && (covered || under_main || its_menu.is_some_and(|owner| owner.handle == panel.handle));
             match (&mut panel.webview, shown) {
                 (Some(webview), true) if panel.covered => webview.hide(),
                 (Some(webview), true) => {
@@ -1418,7 +1416,8 @@ impl Workbench {
 
     fn focused_menu_panel(&self, pending: &PendingWebviewMenu, window: &Window, cx: &App) -> Option<&WebviewPanel> {
         if pending.owner.edit_superseded || !window.is_window_active()
-            || self.context_menu.is_some() || self.quick_inputs.current().is_some() || !self.dialogs.is_empty() || self.keybindings_editor.open
+            || self.context_menu.is_some() || self.quick_inputs.current().is_some() || !self.dialogs.is_empty()
+            || (self.keybindings_editor.open && self.auxiliary_windows.main_window == Some(pending.owner.window))
         {
             return None;
         }
@@ -1549,8 +1548,8 @@ impl Workbench {
     }
 
     /// The panel's editor is in an editor window, not in the main one (as the modal group and a webview view are).
-    fn webview_in_editor_window(&self, handle: &str) -> bool {
-        self.webview_editor_group(handle).and_then(|(group, _)| self.part_of_group(group)).is_some_and(|part| part != super::editor_groups::MAIN_PART)
+    fn webview_in_editor_window(&self, panel: &WebviewPanel) -> bool {
+        self.webview_panel_window(panel).is_some_and(|window| Some(window) != self.auxiliary_windows.main_window)
     }
 
     /// The group and index of the editor that shows the panel, including the modal group.
@@ -2188,7 +2187,7 @@ mod tests {
         let hidden = main.update(cx, |_, window, cx| {
             workbench.update(cx, |workbench, cx| {
                 workbench.window_activated(None, cx);
-                assert!(workbench.webview_in_editor_window("h1"));
+                assert!(workbench.webview_in_editor_window(workbench.webview_panels.panels.iter().find(|panel| panel.handle == "h1").unwrap()));
                 workbench.webview_panels.panels[0].bounds.set(placed);
                 workbench.show_context_menu_actions(vec![command()], &Default::default(), Bounds::new(placed.center(), size(px(0.), px(0.))), Vec::new(), window, cx);
                 assert!(workbench.context_menu_bounds(window)[0].intersects(&placed));
@@ -2812,7 +2811,7 @@ mod tests {
         cx.run_until_parked();
         let auxiliary = workbench.read_with(cx, |workbench, _| {
             let (group, _) = workbench.webview_editor_group("h1").unwrap();
-            assert!(workbench.webview_in_editor_window("h1"));
+            assert!(workbench.webview_in_editor_window(workbench.webview_panels.panels.iter().find(|panel| panel.handle == "h1").unwrap()));
             workbench.group_window(group).unwrap()
         });
         assert_ne!(main, auxiliary);
@@ -2829,8 +2828,10 @@ mod tests {
                 workbench.window_activated(None, cx);
                 workbench.open_keybindings_editor(None, window, cx);
                 assert!(workbench.modal_group_open());
+                workbench.update_webview_panels(window, cx);
                 let panel = workbench.webview_panels.panels.iter().find(|panel| panel.handle == "h1").unwrap();
                 assert_eq!(workbench.webview_panel_window(panel), Some(auxiliary));
+                assert!(!panel.covered);
             });
         }).unwrap();
         auxiliary.update(cx, |_, window, cx| {
@@ -2843,6 +2844,52 @@ mod tests {
                 assert!(workbench.webview_menu_target(owner, window).unwrap().1);
             });
         }).unwrap();
+    }
+
+    /// webview.contribution.ts `overrideCommandForWebview` uses the focused page in the invoking window.
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn an_auxiliary_panel_receives_forwarded_copy_with_or_without_a_main_modal(cx: &mut gpui::TestAppContext) {
+        for modal in [false, true] {
+            let (sender, host) = std::sync::mpsc::channel();
+            let (workbench, cx) = menu_window_with_host(cx, crate::host_sync::HostSync::new(sender));
+            let _events = workbench.update_in(cx, register_menu_callback);
+            let (main, auxiliary) = move_panel_to_its_own_window(&workbench, cx);
+            main.update(cx, |_, window, cx| {
+                window.activate_window();
+                workbench.update(cx, |workbench, cx| {
+                    workbench.window_activated(None, cx);
+                    if modal {
+                        workbench.open_keybindings_editor(None, window, cx);
+                    }
+                    assert_eq!(workbench.keybindings_editor.open, modal);
+                    workbench.update_webview_panels(window, cx);
+                });
+            }).unwrap();
+            auxiliary.update(cx, |_, window, _| window.activate_window()).unwrap();
+            cx.run_until_parked();
+            auxiliary.update(cx, |_, window, cx| {
+                workbench.update(cx, |workbench, cx| {
+                    assert_eq!(workbench.modal_group_open(), modal);
+                    window.focus(&workbench.editor_focus, cx);
+                    let keyboard = install_focused_menu_page(workbench, window);
+                    let page = workbench.webview_panel_mut("h1").unwrap().webview.as_ref().unwrap();
+                    page.view().test_window.set(Some(auxiliary));
+                    show_panel_menu(workbench, json!({ "portItem": true, "preventDefaultContextMenuItems": true }), window, cx);
+                    workbench.update_webview_panels(window, cx);
+                    assert!(!workbench.webview_panel_mut("h1").unwrap().covered && keyboard.get());
+                    workbench.run_context_menu_item(0, 0, false, window, cx);
+                    let call = host.try_iter().find(|call| call.method == "$executeContributedCommand").unwrap();
+                    let key = call.args[0]["webviewMenu"].as_str().unwrap();
+                    let args = [json!("editor.action.clipboardCopyAction"), json!([call.args[1]]), json!(true), json!(key)];
+                    workbench.answer_host_request("MainThreadCommands", "$executeCommand", &args, window, cx).unwrap();
+                    let page = workbench.webview_panel_mut("h1").unwrap().webview.as_mut().unwrap();
+                    let copies = page.queued_scripts_for_test().iter().filter(|script| script.contains(r#""execCommand", "copy""#)).count();
+                    assert_eq!(copies, 1, "main-window modal = {modal}");
+                    workbench.end_webview_menu_callback(key);
+                });
+            }).unwrap();
+        }
     }
 
     #[cfg(target_os = "windows")]
